@@ -572,9 +572,15 @@ def estimate_stderrs(y,scale):
 from scipy import sparse
 from timeit import default_timer as timer
 
-def estimate_w(y,beta,verbose=False):
+def estimate_w(y,beta,verbose=False,solver='lsqr'):
     """
     Estimate regression $Mpi(Y - widehat{gamma(d)})  =  A(r) + hat{beta}w + e$.
+
+    solver : {'lsqr','closed_form'}
+        'lsqr' (default) builds the sparse design and solves by LSQR.
+        'closed_form' solves the same normal equations directly; it gives
+        the same answer wherever the design has full column rank and is
+        much faster, which matters when the fit is repeated in a simulation.
     """
     try:
         y0 = y.stack()
@@ -582,6 +588,11 @@ def estimate_w(y,beta,verbose=False):
         y0 = y
 
     assert np.allclose(y0.groupby(['t','m']).mean(),0), "Pass Mpi(Y - gamma_d) to estimate_w."
+
+    if solver=='closed_form':
+        return _estimate_w_closed_form(y0,beta)
+    elif solver!='lsqr':
+        raise ValueError(f"Unknown solver={solver!r}; expected 'lsqr' or 'closed_form'.")
 
     J = len(beta)
 
@@ -643,6 +654,53 @@ def estimate_w(y,beta,verbose=False):
     # A has (t,m) columns while B has (i,t,m) columns. Concatenation can
     # truncate the combined labels; extract coefficients by solver position.
     what = pd.Series(rslt[0][len(A.columns):],index=B.columns)
+
+    return what,Ar,Ar_se,e3
+
+
+def _estimate_w_closed_form(y0,beta):
+    """Solve the normal equations of estimate_w directly.
+
+    With r_c, q_c, s_c, d_c and n_c the sums over a cell's observed goods of
+    y, beta*y, beta, beta^2 and 1, least squares gives for each (t,m)
+
+        a_tm = sum_c (r_c - s_c q_c/d_c) / sum_c (n_c - s_c^2/d_c),
+        w_c  = (q_c - a_tm s_c) / d_c.
+
+    The denominator of a_tm is zero when beta is constant across the goods
+    of every cell in (t,m); the intercept is then not identified separately
+    from w and is set to zero.
+    """
+    b = pd.DataFrame(beta).iloc[:,0]
+    bj = b.reindex(y0.index.get_level_values('j')).to_numpy(dtype=float)
+    if np.isnan(bj).any():
+        raise KeyError("estimate_w: beta is missing for a good that appears in y.")
+
+    yv = y0.to_numpy(dtype=float)
+    S = pd.DataFrame({'r':yv,'q':bj*yv,'s':bj,'d':bj**2,'n':1.},index=y0.index)
+    cell = S.groupby(['i','t','m'],sort=True)
+    C = cell.sum()
+    g = cell.ngroup().to_numpy()                        # cell of each observation
+
+    tm = C.groupby(['t','m'],sort=True)
+    k = tm.ngroup().to_numpy()                          # (t,m) of each cell
+    num = (C['r'] - C['s']*C['q']/C['d']).groupby(['t','m'],sort=True).sum()
+    den = (C['n'] - C['s']**2/C['d']).groupby(['t','m'],sort=True).sum()
+    a = (num/den.where(den > 1e-9*C['n'].groupby(['t','m'],sort=True).sum())).fillna(0.).to_numpy()
+
+    what = (C['q'] - a[k]*C['s'])/C['d']
+    what.name = None
+
+    e = pd.Series(yv - a[k][g] - bj*what.to_numpy()[g],index=y0.index,name=y0.name)
+
+    eg = e.groupby(['t','m','j'])
+
+    Ar = eg.mean()
+    Ar.name = 'Ar'
+
+    Ar_se = eg.std()/np.sqrt(eg.count())
+
+    e3 = e - eg.transform("mean")
 
     return what,Ar,Ar_se,e3
 #+end_src
@@ -1311,6 +1369,7 @@ class Regression:
                  min_prop_items=0.1,
                  alltm=True,
                  Mpd=False,
+                 w_solver='lsqr',
                  ,**kwargs):
         """To load data, use cfe.read_sql() or cfe.read_pickle().
 
@@ -1340,6 +1399,7 @@ class Regression:
         attrs['min_prop_items'] = min_prop_items
         attrs['alltm'] = alltm
         attrs['Mpd'] = Mpd
+        attrs['w_solver'] = w_solver
 
         if self.attrs is None:
             self.attrs=attrs
@@ -1551,7 +1611,8 @@ class Regression:
 
         b = self.get_beta(verbose=verbose)
 
-        w,Ar,Ar_se,e3 = estimate_w(y0,b,verbose=verbose)
+        # Fits pickled before w_solver existed have no such entry.
+        w,Ar,Ar_se,e3 = estimate_w(y0,b,verbose=verbose,solver=self.attrs.get('w_solver','lsqr'))
 
         self.w = w
         if self.Ar is None: self.Ar = Ar
