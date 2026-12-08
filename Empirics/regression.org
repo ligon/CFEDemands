@@ -746,6 +746,7 @@ the =cov= argument:
 - =hc3= :: $e_{cj}^2/(1-h_{cj})^2$; jackknife-style, conservative.
 - =homoskedastic= :: a single pooled $\hat\sigma^2=\sum e_{cj}^2/\sum_c(|O_c|-1)$ (proper degrees of freedom), reducing the formula to $\hat\sigma^2/\sum_{j\in O_c}\beta_j^2$.
 - =pooled= :: $\hat\sigma_{cj}^2=\Var_i(e)$ within $(t,m,j)$ --- robust to heteroskedasticity across goods and markets, pooled across households so the per-cell estimate is stable (good for inverse-variance weighting downstream).  Not leverage-corrected, so it shares HC0's mild finite-$J$ downward bias.
+- =good= :: one $\sigma_j^2$ per good, pooled across households and periods and solved from the residuals with the projection allowed for exactly (see the section on the variance of a change in $\hat w$).  Unbiased when variances differ across goods but not across households, and stable where =hc2= is not: with the handful of goods a cell typically observes, intervals built on =hc2= cover well under their nominal rate.
 
 All options share the same scale and missing-data handling; they differ
 only in how $\hat\sigma_{cj}^2$ is estimated and corrected.
@@ -779,7 +780,7 @@ def w_var(e,beta,cov=None,min_goods=2):
         ``(i,t,m,j)`` or a wide DataFrame ``(i,t,m) x j``.
     beta : Series
         Frisch elasticities, indexed by good ``j``.
-    cov : {'hc0','hc1','hc2','hc3','homoskedastic','pooled'}, optional
+    cov : {'hc0','hc1','hc2','hc3','homoskedastic','pooled','good'}, optional
         Estimator for the per-good error variance sigma_cj^2.  Leaving it
         unset selects 'hc0' and raises a DeprecationWarning, because that
         default is biased low and is slated to change to 'hc2'; pass cov
@@ -794,6 +795,11 @@ def w_var(e,beta,cov=None,min_goods=2):
         - 'homoskedastic' : single pooled sigma^2 with proper d.o.f.
         - 'pooled'        : Var_i(e) within (t,m,j), pooled across
                             households (stable; shares HC0's finite-J bias).
+        - 'good'          : one variance per good, pooled across households
+                            and periods and corrected exactly for the
+                            projection (see ``w_acov``).  Stable and
+                            unbiased when variances differ across goods but
+                            not across households.
 
         The 'homoskedastic' and 'pooled' options require residuals from
         which (t,m,j) groups can be formed (a Series, or a wide frame with
@@ -814,9 +820,9 @@ def w_var(e,beta,cov=None,min_goods=2):
             DeprecationWarning, stacklevel=2)
         cov = 'hc0'
 
-    if cov not in ('hc0','hc1','hc2','hc3','homoskedastic','pooled'):
+    if cov not in ('hc0','hc1','hc2','hc3','homoskedastic','pooled','good'):
         raise ValueError(f"Unknown cov={cov!r}; expected one of "
-                         "'hc0','hc1','hc2','hc3','homoskedastic','pooled'.")
+                         "'hc0','hc1','hc2','hc3','homoskedastic','pooled','good'.")
 
     # Only the homoskedastic estimator (a pooled sigma^2) is defined for
     # single-good cells; the residual-based estimators (hc*, pooled) need
@@ -826,6 +832,9 @@ def w_var(e,beta,cov=None,min_goods=2):
                          f"not cov={cov!r} (needs per-cell residual d.o.f.).")
 
     E = e.unstack('j') if e.ndim==1 else e
+
+    if cov=='good':
+        return w_acov(E,beta,lag=0,cov='good').rename(None)
 
     beta = pd.Series(beta).reindex(E.columns)
     if not np.isfinite(beta.astype(float).to_numpy()).all():
@@ -1049,6 +1058,926 @@ def estimate_pi(y,b,w,Ar,gamma_d,verbose=False):
     e4 = e4.reorder_levels(['i','t','m','j']).sort_index()
 
     return pi, pi_se, e4
+#+end_src
+
+** What $\pi$ and $w$ identify, and stochastic discount factors
+The intercept returned by =estimate_pi= is the least-squares $(t,m)$
+intercept of the regression that =estimate_w= fits: it equals the mean
+over the observations in $(t,m)$ of $y-\gamma^\T d$ less the mean of
+$\beta_j\hat w_c$.  Since $A(r)$ is orthogonal to $(1,\beta)$ across
+goods, weighting each good by its number of observations, the mean log
+expenditure on good $j$ at the average household is
+$\hat\pi+\beta_j\bar{\hat w}+A_j$, and so $\hat\pi$ is the intercept and
+the mean of $\hat w$ the slope of a regression across goods of mean log
+expenditures on $\beta_j$.  That orthogonality is all that identifies the
+level of $w$ in a market-period.
+
+Under Frisch demands, $\log x_j=(1-b_j)\log p_j+b_jw$ with $w=-\log\lambda$
+and $\lambda$ the marginal utility of a unit of currency.  A uniform rise
+in prices of $P$ lowers $\log\lambda$ by $P$ at given quantities and
+raises every log expenditure by $P$.  The regression assigns that to the
+intercept.  So $\hat w$ is minus the log of the marginal utility of
+/real/ expenditure, $\hat\pi$ carries the price level, and for two
+periods $s<t$
+\[
+   \log\frac{\lambda_{it}}{\lambda_{is}}\ \text{(real)} = -k(\hat w_{it}-\hat w_{is}),
+   \qquad
+   \log\frac{\lambda_{it}}{\lambda_{is}}\ \text{(nominal)} = -k(\hat w_{it}-\hat w_{is})-(\hat\pi_t-\hat\pi_s),
+\]
+where $k$ is the scale that maps the estimated $w$ into the true one
+($\beta$ is identified only up to scale), to be supplied or estimated by
+the user.  The price index enters with coefficient one whatever $k$ is.
+A return measured as a ratio of money prices is priced by the nominal
+ratio.  With relative price changes $\hat\pi$ and the index that
+deflates $\lambda$ differ by a contrast in those changes; see
+=cfe.dgp.implied_indices=.
+
+*** Sampling variance of $\hat\pi$
+With \beta treated as known and homoskedastic errors, the partitioned
+inverse used for =w_cov= gives $\Var(\hat\pi_{tm})=\sigma^2V_{22,tm}$ and
+$\Cov(\hat\pi_{tm},\hat w_c)=-\sigma^2U_cV_{22,tm}$ for a cell $c$ in
+$(t,m)$.  The attribute =pi_se= is not this quantity: it is the standard
+deviation of the fitted residuals over $\sqrt{n}$, which ignores that the
+intercept is estimated jointly with every $\hat w_c$ and is nearly
+collinear with them when \beta varies little within a cell.  The ratio
+of the two variances is $n_{tm}/(n_{tm}-\sum_cs_c^2/d_c)$, or
+$1+\bar\beta^2/\Var(\beta)$ with every good observed.  Use =pi_var=.
+
+Log expenditures are measured from each good's mean over the whole
+sample before $\pi$ is estimated, so $\hat\pi$ is identified only up to a
+constant, and its error excludes the mean error of each good.  With $T$
+market-periods of equal size that removes a share $1/T$ of the variance;
+=pi_var= allows for it by default.
+
+The errors of $\hat\pi$ and of the part of $\hat w$ common to a
+market-period nearly offset.  In $-k\hat w_c-\hat\pi_{tm}$ the common
+error has variance $\sigma^2V_{22,tm}(kU_c-1)^2$, which vanishes at
+$k=1/U_c$, a value close to the mean of \beta over the goods the cell
+observes.
+
+*** Sampling variance of a change in $\hat w$
+The error in $\hat w_c$ is $\sum_ja_{cj}\epsilon_{cj}-U_c\,\text{err}(\hat\pi_{tm})$,
+with $a_{cj}=\beta_j/d_c$, and the error in the intercept is
+$V_{22,tm}\sum_{c\in tm}\sum_jm_{cj}\epsilon_{cj}$ with
+$m_{cj}=1-s_c\beta_j/d_c$.  Everything of interest here (a level, a
+change, an intercept, the mean of a log SDF over a market-period) is
+linear in the errors $\epsilon$, so its variance follows from their
+covariances.
+
+The errors of $\hat w$ for one household in two periods are correlated
+when the errors in its log expenditures on a good persist.  If
+$\gamma_j(\ell)$ is the covariance of those errors for good $j$ at lag
+$\ell$,
+\[
+   \Cov(\hat w_c,\hat w_{c'}) = \sum_{j\in O_c\cap O_{c'}}a_{cj}a_{c'j}\gamma_j(\ell),
+\]
+and the variance of a change is the sum of the two level variances less
+twice this.  Two estimators of the covariances of $\epsilon$ are offered.
+- =good= :: one $\gamma_j(\ell)$ per good, pooled over households and
+  periods.  The residuals are projections, so for a good observed in both
+  cells $\E e_{cj}e_{c'j}=\sum_{k\in O_c\cap O_{c'}}M_{c,jk}M_{c',jk}\gamma_k(\ell)$,
+  with $M_c=I-\beta\beta^\T/d_c$ over the goods of cell $c$; these
+  equations are solved for $\gamma(\ell)$ by least squares over all
+  pairs of cells.  At $\ell=0$ this is a variance for each good that is
+  exact for the projection.  It is the default.
+- =hc2= :: each cell's own products of leverage-scaled residuals
+  $e_{cj}/\sqrt{1-h_{cj}}$.  The variance of a difference is then a sum of
+  squares.  It allows error variances to differ across households, but
+  with the few goods a cell typically observes it is so noisy that
+  nominal 95% intervals cover well under 90%, and the antilog correction
+  built on it is biased.
+
+Both take errors to be uncorrelated across the goods of a cell.
+
+*** Example
+#+begin_src python :tangle no
+import numpy as np
+import cfe
+
+r = cfe.regression.Regression(y=y,d=d)
+
+k = 1.2                              # exponent on the ratio of marginal utilities
+
+M = r.sdf(k=k)                       # real SDF, lambda_t/lambda_{t-1} to the power k
+Mn = r.sdf(k=k,nominal=True)         # nominal: prices a return measured in money
+se = np.sqrt(r.sdf_var(k=k,nominal=True))   # s.e. of each household's log SDF
+
+# Mean log SDF of each market-period, with its sampling error and with what
+# the scatter of A(r) across goods says about the identifying assumption.
+m = r.log_sdf(k=k,nominal=True).groupby(['t','m']).mean()
+m_se = np.sqrt(r.sdf_mean_var(k=k,nominal=True))
+m_benchmark = np.sqrt(r.goods_scatter_var(k=k,nominal=True))
+
+lam = r.predicted_lambda('unbiased')         # lambda as a dependent variable
+lam_i = r.predicted_lambda('posterior')      # lambda as a regressor or prediction
+pi_se = np.sqrt(r.pi_var())                  # not r.pi_se
+#+end_src
+
+*** Antilogs
+If $\hat x=x+\epsilon$ with $\epsilon$ normal with variance $v$ given
+$x$, then $\E e^{\hat x}=e^{x+v/2}$.  Which correction is right depends
+on the use.
+- =unbiased= :: $e^{\hat x-v/2}$ has expectation $e^x$ given $x$.  Use
+  it when the antilog is averaged or is a dependent variable.  Dividing
+  two unbiased levels does /not/ give an unbiased ratio (the two
+  corrections cancel); apply the correction to the variance of the
+  difference instead.
+- =posterior= :: with a normal prior for $x$ within a group, whose mean
+  and variance are taken from the data, the posterior mean of $e^x$ is
+  $e^{m+Bv/2}$ with $m=\mu+B(\hat x-\mu)$ and $B=\tau^2/(\tau^2+v)$.
+  Use it to predict $e^x$ for a household or as a regressor.
+- =flat= :: $e^{\hat x+v/2}$, the posterior mean under a flat prior; this
+  is what =predicted_lambda= has returned until now.
+- =naive= :: $e^{\hat x}$, median-unbiased.
+
+*** A placebo from splitting the goods
+The assumptions behind these variances and corrections (errors
+uncorrelated across goods, with a variance for each good that is the
+same for every household, and near enough normal) can be checked on the
+data without simulation.  The residuals cannot be resampled as they
+stand: within a cell they are orthogonal to \beta, and the component of
+the error along \beta, which is the error in $\hat w$, is exactly what
+they lack.  But split a household's goods into two groups and estimate
+$w$ from each.  The difference between the two estimates is
+\[
+   D_c = \sum_{j\in A}\frac{\beta_je_{cj}}{d_A} - \sum_{j\in B}\frac{\beta_je_{cj}}{d_B}
+       = \sum_{j\in A}\frac{\beta_j\epsilon_{cj}}{d_A} - \sum_{j\in B}\frac{\beta_j\epsilon_{cj}}{d_B},
+\]
+the same combination of the true errors as of the residuals, because the
+error in $\hat w_c$ enters both groups alike and cancels.  Its true
+value is zero and its variance under the assumptions is known, and it has
+the form of the change in $\hat w$ from which an SDF is built.
+=split_goods_check= reports how its variance, coverage and corrected
+antilog compare with what they should be.
+
+*** Diagnostics from covariances between goods
+Errors idiosyncratic to a good do not enter the covariance between log
+expenditures on two different goods.  With $x$ the log expenditures net
+of $\gamma^\T d$ and of $(t,m,j)$ means, and $u$ a shock common to all
+of a household's goods with unit loading (its own price level, its
+reporting scale),
+\[
+   \Cov(x_{j,t},x_{k,t-\ell}) = g_w(\ell)\beta_j\beta_k + g_u(\ell),\qquad j\neq k,
+\]
+so a regression across pairs of goods gives the autocovariances of $w$
+free of that error, and the variance of $u$.  The part of $u$
+correlated with $w$ is not separately identified; it shifts the
+loadings.  The estimates are attenuated when goods are more often
+observed for households with high $w$.
+#+name: code:sdf
+#+begin_src python
+def _lag_rows(index,lag=1):
+    """Position of each household's row `lag` periods earlier, or -1.
+
+    Periods are ranked over all those present in `index`, so `lag` counts
+    periods of the panel, not units of `t`.
+    """
+    i = index.get_level_values('i')
+    t = index.get_level_values('t')
+    pos = pd.Index(t.unique()).sort_values().get_indexer(t)
+    key = pd.MultiIndex.from_arrays([i,pos])
+    if key.has_duplicates:
+        raise ValueError("A household appears more than once in a period.")
+    return key.get_indexer(pd.MultiIndex.from_arrays([i,pos-lag]))
+
+
+class _WStage:
+    """Arrays describing the w-stage regression, one row per cell c=(i,t,m).
+
+    With eps the errors in log expenditures, the error in w_hat_c is
+    sum_j a_cj eps_cj - U_c err(pi_tm), and the error in the (t,m) intercept
+    is V22_tm sum_{c in tm} sum_j m_cj eps_cj, where
+
+        a_cj = beta_j/d_c,   m_cj = 1 - s_c beta_j/d_c,   U_c = s_c/d_c,
+
+    and a, m are zero for goods the cell does not observe.  The variance of
+    anything linear in the errors then follows from their covariances, which
+    are estimated in one of two ways (argument ``cov`` of ``form``):
+
+    'good' : one covariance per good at each lag, pooled over households and
+             periods and corrected for the projection (see ``gamma``);
+    'hc2'  : each cell's own products of leverage-scaled residuals
+             e_cj/sqrt(1-h_cj).
+    """
+    def __init__(self,e,beta):
+        E = e.unstack('j') if e.ndim==1 else e
+        V = w_cov(E,beta)
+        b = pd.Series(beta).reindex(E.columns).to_numpy(dtype=float)
+        Ev = E.to_numpy(dtype=float)
+        obs = np.isfinite(Ev) & np.isfinite(b)[None,:]
+        b = np.where(np.isfinite(b),b,0.)
+        n = obs.sum(axis=1)
+        s = obs@b
+        d = obs@b**2
+        ok = (n>=2) & (d>0)
+        dd = np.where(d>0,d,1.)[:,None]
+
+        self.index = E.index
+        self.obs = obs
+        self.ok = ok                                    # cells with a usable w
+        self.e = np.where(obs,Ev,0.)
+        self.b = b
+        self.a = np.where(obs & ok[:,None],b[None,:]/dd,0.)
+        self.h = np.where(obs & ok[:,None],b[None,:]**2/dd,0.)
+        self.m = np.where(obs,1 - s[:,None]*b[None,:]/dd,0.)
+        self.U = np.where(ok,s/dd[:,0],np.nan)
+        self.sigma2 = V.sigma2
+
+        tm = pd.MultiIndex.from_arrays([E.index.get_level_values('t'),
+                                        E.index.get_level_values('m')],names=['t','m'])
+        self.tm,self.markets = tm.factorize()           # market-period of each cell
+        self.markets.names = ['t','m']
+        self.v22 = V.V22.reindex(self.markets).to_numpy(dtype=float)
+
+        with np.errstate(divide='ignore',invalid='ignore'):
+            self.z = np.where(self.h<1-1e-12,self.e/np.sqrt(1-self.h),np.nan)
+        self.periods = E.index.get_level_values('t').nunique()
+        # The residuals have mean zero within each (t,m,j), which removes a
+        # share 1/n_tmj of their variance.
+        cnt = self.by_market(obs.astype(float))[self.tm]
+        self.dof = np.where(cnt>1,1-1/np.maximum(cnt,2),1.)
+        self._gamma = {}
+        self._pairs = {}
+
+    def pairs(self,lag):
+        """Rows of the cells with a usable w, and of the same households' cells `lag` periods earlier."""
+        if lag not in self._pairs:
+            if lag==0:
+                rows = np.flatnonzero(self.ok)
+                self._pairs[lag] = rows,rows
+            else:
+                prev = _lag_rows(self.index,lag)
+                rows = np.flatnonzero(prev>=0)
+                p = prev[rows]
+                keep = self.ok[rows] & self.ok[p]
+                self._pairs[lag] = rows[keep],p[keep]
+        return self._pairs[lag]
+
+    def gamma(self,lag):
+        """Covariance of each good's errors `lag` periods apart, pooled over households.
+
+        The residuals are projections, e_c = M_c eps_c with
+        M_c = I - beta beta'/d_c over the goods of cell c, so for a good j
+        observed in both cells of a pair
+
+            E e_cj e_c'j = sum_k M_c,jk M_c',jk gamma_k,
+
+        the sum over the goods common to the two cells.  gamma solves these
+        equations by least squares over all pairs, after scaling the
+        residuals for the degrees of freedom lost to the (t,m,j) means.  A
+        good never observed in both cells of a pair gets zero.
+        """
+        if lag in self._gamma:
+            return self._gamma[lag]
+        rows,p = self.pairs(lag)
+        J = self.obs.shape[1]
+        common = self.obs[rows] & self.obs[p]
+        prod = self.e[rows]*self.e[p]/np.sqrt(self.dof[rows]*self.dof[p])
+        lev = (1-self.h[rows])*(1-self.h[p])
+        G = np.zeros((J,J))
+        g = np.zeros(J)
+        diag = np.arange(J)
+        chunk = max(1,int(4e6/J**2))
+        for s in range(0,len(rows),chunk):
+            c = common[s:s+chunk].astype(float)
+            # M_c,jk M_c',jk = (a_cj a_c'j)(beta_k^2) for j != k, since
+            # M_c,jk = -beta_j beta_k/d_c = -a_cj beta_k.
+            X = (self.a[rows[s:s+chunk]]*self.a[p[s:s+chunk]])[:,:,None]*(self.b**2)[None,None,:]
+            X[:,diag,diag] = lev[s:s+chunk]
+            X = X*c[:,:,None]*c[:,None,:]
+            G += np.einsum('pjk,pjl->kl',X,X)
+            g += np.einsum('pjk,pj->k',X,prod[s:s+chunk]*c)
+        self._gamma[lag] = np.linalg.lstsq(G,g,rcond=None)[0] if len(rows) else np.zeros(J)
+        return self._gamma[lag]
+
+    def form(self,x,y,rows,p,lag,cov):
+        """sum_j x[rows,j] y[p,j] Cov(eps[rows,j],eps[p,j]), one value per pair of cells."""
+        if cov=='good':
+            return (x[rows]*y[p])@self.gamma(lag)
+        elif cov=='hc2':
+            xy = x[rows]*y[p]
+            return np.where(xy!=0,xy*self.z[rows]*self.z[p],0.).sum(axis=1)
+        raise ValueError(f"Unknown cov={cov!r}; expected 'good' or 'hc2'.")
+
+    def linear_var(self,C,cov,lags=(),centered=False):
+        """Variance of sum_cj C[c,j] eps_cj, with errors correlated within household-good at `lags`.
+
+        centered : the errors enter net of each good's mean over the whole
+            sample (log expenditures are measured from good means before w
+            is estimated), which amounts to removing from each column of C
+            its mean over the cells that observe the good.  The coefficients
+            are then nonzero in every period, so pass every lag.
+        """
+        if centered:
+            C = C - self.obs*(C.sum(axis=0)/np.maximum(self.obs.sum(axis=0),1))[None,:]
+        rows,_ = self.pairs(0)
+        v = np.nansum(self.form(C,C,rows,rows,0,cov))
+        for l in lags:
+            rows,p = self.pairs(l)
+            v += 2*np.nansum(self.form(C,C,rows,p,l,cov))
+        return v
+
+    def by_market(self,x,rows=None):
+        """Sum the rows of x (one per cell, or those in `rows`) within market-periods."""
+        tm = self.tm if rows is None else self.tm[rows]
+        out = np.zeros((len(self.markets),)+np.shape(x)[1:])
+        np.add.at(out,tm,x)
+        return out
+
+
+def w_acov(e,beta,lag=1,cov='good'):
+    """Covariance of the errors in w_hat for a household in two periods.
+
+    This is the part of the error that comes from the cell's own goods; the
+    part common to a market-period, from the estimated intercept, is in
+    ``pi_var`` and ``sdf_var``.  With ``lag=0`` it is the variance of that
+    part, as in ``w_var``.
+
+    Parameters
+    ----------
+    e : Series or DataFrame
+        Residuals of the w-stage (``self.e3``).
+    beta : Series
+        Frisch elasticities, indexed by good ``j``.
+    lag : int
+        Number of periods between the two cells (periods of the panel are
+        ranked; a household absent in between does not shorten the lag).
+    cov : {'good','hc2'}
+        'good' : one error covariance per good at this lag, pooled over
+                 households and periods, and exact for the projection.
+        'hc2'  : each pair's own products of leverage-scaled residuals.
+                 Robust to variances that differ across households, but
+                 very noisy when a cell has few goods.
+
+    Returns
+    -------
+    Series indexed (i,t,m)
+        Covariance between the cell and the same household's cell ``lag``
+        periods earlier; NaN where there is none or either has under two goods.
+    """
+    W = e if isinstance(e,_WStage) else _WStage(e,beta)
+    rows,p = W.pairs(lag)
+    out = np.full(len(W.index),np.nan)
+    out[rows] = W.form(W.a,W.a,rows,p,lag,cov)
+    return pd.Series(out,index=W.index,name='w_acov')
+
+
+def pi_var(e,beta,cov='good',centered=True,persistent=True):
+    """Sampling variance of the (t,m) intercepts pi_hat.
+
+    The intercept is estimated jointly with every w_c of its market-period.
+    With beta treated as known and homoskedastic errors its least-squares
+    variance is sigma2*V22, with V22 as in ``w_cov``.  (The attribute
+    ``pi_se`` is not a standard error of pi_hat: it ignores that w is
+    estimated, and is several times too small.)
+
+    Parameters
+    ----------
+    e : Series or DataFrame
+        Residuals of the w-stage (``self.e3``).
+    beta : Series
+        Frisch elasticities, indexed by good ``j``.
+    cov : {'good','hc2','homoskedastic'}
+        'good'          : error covariances per good, pooled over households.
+        'hc2'           : each observation's own leverage-scaled residual.
+        'homoskedastic' : one pooled error variance; with ``centered=False``
+                          this is sigma2*V22.
+    centered : bool
+        Log expenditures are measured from each good's mean over the whole
+        sample before pi is estimated, so pi_hat is identified only up to a
+        constant and its error excludes the mean error of each good.  True
+        (the default) gives the variance of pi_hat as so normalized.  The
+        difference is large when there are few market-periods (a half, with
+        two).
+    persistent : bool
+        Allow a household's errors on a good to be correlated across
+        periods.  This matters only through the centering, and not for
+        cov='homoskedastic'.
+
+    Returns
+    -------
+    Series indexed (t,m).
+    """
+    W = e if isinstance(e,_WStage) else _WStage(e,beta)
+    K = len(W.markets)
+    if cov=='homoskedastic':
+        v = W.by_market(W.m**2).sum(axis=1)
+        if centered:
+            v = v - (W.by_market(W.m)**2/np.maximum(W.obs.sum(axis=0),1)).sum(axis=1)
+        v = W.sigma2*v
+    elif cov in ('good','hc2'):
+        lags = range(1,W.periods) if (centered and persistent) else ()
+        v = np.array([W.linear_var(np.where((W.tm==g)[:,None],W.m,0.),cov,lags,centered) for g in range(K)])
+    else:
+        raise ValueError(f"Unknown cov={cov!r}; expected 'good', 'hc2' or 'homoskedastic'.")
+
+    return pd.Series(W.v22**2*v,index=W.markets,name='pi_var')
+
+
+def level_var(e,beta,power=1.,cov='good',common=True):
+    """Sampling variance of ``power*w_hat`` for each cell.
+
+    The sum of the part from the cell's own goods (``w_acov`` at lag 0) and,
+    if ``common``, the part from the estimated intercept of its
+    market-period, ``U_c^2 Var(pi_tm)``, which every cell there shares.
+
+    Returns
+    -------
+    Series indexed (i,t,m).
+    """
+    W = e if isinstance(e,_WStage) else _WStage(e,beta)
+    v = w_acov(W,None,lag=0,cov=cov).to_numpy()
+    if common:
+        v = v + W.U**2*pi_var(W,None,cov=cov).to_numpy()[W.tm]
+    return pd.Series(power**2*v,index=W.index,name='level_var')
+
+
+def log_sdf(w,k=1.,lag=1,pi=None):
+    """Log of each household's stochastic discount factor between two periods.
+
+    ``-k*(w_t - w_s)``, less ``pi_t - pi_s`` if the price index ``pi`` is
+    given (the nominal SDF), with ``s`` the period ``lag`` before ``t``.
+
+    Parameters
+    ----------
+    w : Series indexed (i,t,m)
+        Welfare weights.
+    k : float
+        Exponent on the ratio of marginal utilities.
+    lag : int
+        Number of periods between the two cells.
+    pi : Series indexed (t,m), optional
+        Price index; if given the result is the nominal log SDF.
+
+    Returns
+    -------
+    Series indexed (i,t,m), dated at the later period; NaN where the
+    household has no cell ``lag`` periods earlier.
+    """
+    prev = _lag_rows(w.index,lag)
+    wv = w.to_numpy(dtype=float)
+    x = -k*(wv - wv[prev])
+    if pi is not None:
+        tm = pd.MultiIndex.from_arrays([w.index.get_level_values('t'),w.index.get_level_values('m')])
+        pv = pi.reorder_levels(['t','m']).reindex(tm).to_numpy(dtype=float)
+        x = x - (pv - pv[prev])
+    return pd.Series(np.where(prev>=0,x,np.nan),index=w.index,name='log_sdf')
+
+
+def _pi_acov(W,rows,p,lag,cov):
+    """Covariance of the intercept errors of the two market-periods of each pair of cells."""
+    K = len(W.markets)
+    q = np.bincount(W.tm[rows]*K + W.tm[p],weights=W.form(W.m,W.m,rows,p,lag,cov),minlength=K*K)
+    return (q.reshape(K,K)*np.outer(W.v22,W.v22))[W.tm[rows],W.tm[p]]
+
+
+def sdf_var(e,beta,k=1.,lag=1,nominal=False,cov='good',persistent=True,parts=False):
+    """Sampling variance of a household's log stochastic discount factor.
+
+    The log SDF is ``-k*(w_t - w_s)`` (real) or
+    ``-k*(w_t - w_s) - (pi_t - pi_s)`` (nominal), ``s`` being ``lag`` periods
+    before ``t``.  Its error has a part from the household's own goods,
+
+        k^2 [ Var(w_t) + Var(w_s) - 2 Cov(w_t,w_s) ],
+
+    and a part shared with everyone in the two market-periods, from the
+    estimated intercepts,
+
+        Var[ (k U_t - n) err(pi_t) - (k U_s - n) err(pi_s) ],   n = 1 if nominal else 0.
+
+    The second is small for one household but does not average out over
+    households; see ``sdf_mean_var`` for the variance of a mean.
+
+    Parameters
+    ----------
+    e : Series or DataFrame
+        Residuals of the w-stage (``self.e3``).
+    beta : Series
+        Frisch elasticities, indexed by good ``j``.
+    k : float
+        Exponent on the ratio of marginal utilities.
+    lag : int
+        Number of periods between the two cells.
+    nominal : bool
+        Include the change in the price index pi.
+    cov : {'good','hc2'}
+        How error covariances are estimated; see ``w_acov``.
+    persistent : bool
+        Allow a household's errors on a good to be correlated across the
+        two periods.  False takes them to be independent, which overstates
+        the variance when errors persist.
+    parts : bool
+        Return a DataFrame with columns ``own`` and ``common`` instead of
+        their sum.
+
+    Returns
+    -------
+    Series (or DataFrame) indexed (i,t,m); NaN where there is no earlier cell.
+    """
+    W = e if isinstance(e,_WStage) else _WStage(e,beta)
+    rows,p = W.pairs(lag)
+    allc,_ = W.pairs(0)
+
+    v = np.full(len(W.index),np.nan)
+    v[allc] = W.form(W.a,W.a,allc,allc,0,cov)
+    own = np.full(len(W.index),np.nan)
+    own[rows] = v[rows] + v[p]
+    if persistent:
+        own[rows] -= 2*W.form(W.a,W.a,rows,p,lag,cov)
+    own = k**2*own
+
+    f = k*W.U - (1. if nominal else 0.)
+    vpi = W.v22**2*W.by_market(W.form(W.m,W.m,allc,allc,0,cov),allc)
+    common = np.full(len(W.index),np.nan)
+    common[rows] = f[rows]**2*vpi[W.tm[rows]] + f[p]**2*vpi[W.tm[p]]
+    if persistent:
+        common[rows] -= 2*f[rows]*f[p]*_pi_acov(W,rows,p,lag,cov)
+
+    if parts:
+        return pd.DataFrame({'own':own,'common':common},index=W.index)
+    return pd.Series(own+common,index=W.index,name='sdf_var')
+
+
+def sdf_mean_var(e,beta,k=1.,lag=1,nominal=False,cov='good',persistent=True):
+    """Sampling variance of the mean log SDF of a market-period.
+
+    The mean is over the households of market-period (t,m) that are also
+    observed ``lag`` periods earlier.  Its error combines the mean of the
+    households' own errors with the errors of the intercepts, which every
+    household shares; all are linear in the errors of log expenditures, and
+    the variance is computed from those.
+
+    Arguments are those of ``sdf_var``.  This is the sampling error given
+    the identifying assumption that A(r) is orthogonal to (1,beta) across
+    goods; ``goods_scatter_var`` gauges how much that assumption itself
+    leaves undetermined.
+
+    Returns
+    -------
+    Series indexed (t,m); NaN for market-periods with no such households.
+    """
+    W = e if isinstance(e,_WStage) else _WStage(e,beta)
+    rows,p = W.pairs(lag)
+    f = k*W.U - (1. if nominal else 0.)
+    lags = range(1,W.periods) if persistent else ()
+
+    out = np.full(len(W.markets),np.nan)
+    for g in np.unique(W.tm[rows]):
+        sel = W.tm[rows]==g
+        r,q = rows[sel],p[sel]
+        N = r.size
+        C = np.zeros_like(W.a)                          # coefficient on each error
+        C[r] -= k*W.a[r]/N
+        C[q] += k*W.a[q]/N
+        ing = W.tm==g
+        C[ing] += f[r].sum()/N*W.v22[g]*W.m[ing]
+        for g2 in np.unique(W.tm[q]):
+            ing2 = W.tm==g2
+            C[ing2] -= f[q[W.tm[q]==g2]].sum()/N*W.v22[g2]*W.m[ing2]
+        out[g] = W.linear_var(C,cov,lags,centered=True)
+
+    return pd.Series(out,index=W.markets,name='sdf_mean_var')
+
+
+def split_goods_check(e,beta,k=1.,lag=0,splits=100,seed=0,outlier=4.):
+    """Placebo test of the variance of w_hat and of the antilog correction, on the data themselves.
+
+    The goods of each cell are split at random into two halves, and w is
+    estimated from each half separately.  The difference D_c between the
+    two estimates is a linear combination of the errors in log expenditures
+    from which the projection cancels: it is observed exactly, its true
+    value is zero, and if errors are uncorrelated across goods with variance
+    gamma_j it has variance v_c = sum_j c_cj^2 gamma_j, where c_cj is
+    beta_j/d over the goods of the first half and minus that over the
+    second.  D_c has the form of the change in w_hat from which an SDF is
+    built, with the truth known.  So without simulating anything:
+
+    - mean(D^2)/mean(v) checks the variance, and by the number of goods
+      shows whether error variances differ with it;
+    - the share of |D| below 1.96 sqrt(v) checks coverage;
+    - the mean of exp(k D - k^2 v/2) checks the antilog correction at
+      exponent k, and the mean of exp(k D) shows what it corrects.
+
+    Gross errors in a few reports can dominate the mean of an antilog, so
+    those two means are also given for the bulk, leaving out the cases
+    with |D| above ``outlier`` standard errors and scaled so that the
+    target is still one if the rest is normal.
+
+    A cell with n goods here stands for a change between two cells of n/2
+    goods each.  What the check cannot see: D is symmetric by construction,
+    so skewness of the errors, which matters for a level but not for a
+    ratio, is not tested; and errors correlated across goods move the
+    variance ratio only weakly once a cell has more than a few goods,
+    because a pair of goods falls in the same half about as often as not
+    (see ``cross_good_autocov`` for those).
+
+    With ``lag>0`` the statistic is the change in D between a cell and the
+    same household's cell ``lag`` periods earlier; its variance involves
+    the covariances of errors at that lag, so this checks the treatment of
+    persistence.
+
+    Parameters
+    ----------
+    e : Series or DataFrame
+        Residuals of the w-stage (``self.e3``).
+    beta : Series
+        Frisch elasticities, indexed by good ``j``.
+    k : float
+        Exponent for the antilog.
+    lag : int
+    splits : int
+        Number of random splits; standard errors are over cells.
+    seed : int
+    outlier : float
+        Cutoff, in standard errors, for the ``bulk`` columns.
+
+    Returns
+    -------
+    DataFrame indexed by the number of goods observed in the cell, with a
+    last row ``'all'``, and columns ``cells``, ``var_ratio``, ``coverage``,
+    ``kurtosis`` (of D/sqrt(v); 3 if normal), ``antilog``, ``antilog_se``,
+    ``naive``, ``naive_se``, ``outliers`` (share beyond the cutoff),
+    ``antilog_bulk``, ``antilog_bulk_se``, ``naive_bulk``, ``naive_bulk_se``.
+    """
+    from scipy.special import ndtr
+
+    W = e if isinstance(e,_WStage) else _WStage(e,beta)
+    rng = np.random.default_rng(seed)
+    hh,_ = pd.factorize(W.index.get_level_values('i'))
+    J = W.obs.shape[1]
+    g0 = W.gamma(0)
+    gl = W.gamma(lag) if lag else None
+    rows,p = W.pairs(lag)
+    n = W.obs.sum(axis=1)
+    ng = n[rows]
+
+    names = ('count','d2','v','cover','z2','z4','anti','naive','bulk','anti_b','naive_b')
+    acc = {nm:np.zeros(rows.size) for nm in names}
+    for s in range(splits):
+        # A household's goods in a random order; a cell's first half are the
+        # first half of those it observes.
+        u = np.where(W.obs,rng.random((hh.max()+1,J))[hh],np.inf)
+        rank = u.argsort(axis=1).argsort(axis=1)
+        nA = n//2 + (rng.random(n.size)<0.5)*(n%2)
+        A = W.obs & (rank<nA[:,None])
+        B = W.obs & ~A
+        dA,dB = A@W.b**2,B@W.b**2
+        ok = (dA>0) & (dB>0)
+        c = np.where(ok[:,None],A*W.b/np.where(ok,dA,1.)[:,None] - B*W.b/np.where(ok,dB,1.)[:,None],0.)
+        D = (c*W.e).sum(axis=1)
+        v = c**2@g0
+        if lag:
+            use = ok[rows] & ok[p]
+            D,v = D[rows]-D[p],v[rows]+v[p]-2*(c[rows]*c[p])@gl
+        else:
+            use,D,v = ok[rows],D[rows],v[rows]
+        use = use & (v>0)
+        se = np.sqrt(np.where(use,v,1.))
+        z2 = np.where(use,D**2/se**2,0.)
+        bulk = use & (z2<=outlier**2)
+        # E[exp(kD) | |D|<c se] = exp(k^2 v/2) (Phi(c-k se)-Phi(-c-k se))/(2 Phi(c)-1) under normality.
+        target = (ndtr(outlier-k*se)-ndtr(-outlier-k*se))/(2*ndtr(outlier)-1)
+        with np.errstate(over='ignore'):
+            anti,naive = np.exp(k*D-k**2*v/2),np.exp(k*D)
+        for nm,x,m in (('count',1.,use),('d2',D**2,use),('v',v,use),('cover',z2<1.96**2,use),
+                       ('z2',z2,use),('z4',z2**2,use),('anti',anti,use),('naive',naive,use),
+                       ('bulk',1.,bulk),('anti_b',anti/target,bulk),('naive_b',naive/target,bulk)):
+            acc[nm] += np.where(m,x,0.)
+
+    have = acc['count']>0
+    def mean_se(x,cnt):
+        m = x[cnt>0]/cnt[cnt>0]                          # mean over splits, cell by cell
+        return m.mean(),(m.std(ddof=1)/np.sqrt(m.size) if m.size>1 else np.nan)
+
+    def summary(sel):
+        cnt = acc['count'][sel]
+        out = {'cells':int(sel.sum()),'var_ratio':acc['d2'][sel].sum()/acc['v'][sel].sum(),
+               'coverage':acc['cover'][sel].sum()/cnt.sum(),
+               'kurtosis':(acc['z4'][sel].sum()/cnt.sum())/(acc['z2'][sel].sum()/cnt.sum())**2}
+        out['antilog'],out['antilog_se'] = mean_se(acc['anti'][sel],cnt)
+        out['naive'],out['naive_se'] = mean_se(acc['naive'][sel],cnt)
+        out['outliers'] = 1-acc['bulk'][sel].sum()/cnt.sum()
+        out['antilog_bulk'],out['antilog_bulk_se'] = mean_se(acc['anti_b'][sel],acc['bulk'][sel])
+        out['naive_bulk'],out['naive_bulk_se'] = mean_se(acc['naive_b'][sel],acc['bulk'][sel])
+        return out
+
+    out = {g:summary(have & (ng==g)) for g in np.unique(ng[have])}
+    out['all'] = summary(have)
+    out = pd.DataFrame(out).T
+    out.index.name = 'goods'
+    return out
+
+
+def goods_scatter_var(Ar,beta,counts,k=1.,lag=1,nominal=False,Ar_se=None):
+    """Variance of a market-period's mean log SDF implied by the scatter of A(r) across goods.
+
+    The mean of w_hat in a market-period is the slope, and pi_hat the
+    intercept, of a regression across goods of mean log expenditures on
+    beta, weighted by counts; A(r) are its residuals.  If the true
+    period-good effects are draws unrelated to beta, their scatter moves
+    the slope and intercept, by an amount no household-level standard error
+    reflects.  This returns the classical variance of
+    ``-k*(slope_t - slope_s) - n*(intercept_t - intercept_s)`` from the
+    variances and covariance of A(r) across goods at t and s.  With few
+    goods it is rough; it is a benchmark for the wave-to-wave changes, not
+    a standard error to carry into inference.  It is additional to the
+    sampling variance in ``sdf_mean_var``, provided the sampling error of
+    A(r) itself is taken out of its scatter (argument ``Ar_se``).
+
+    Parameters
+    ----------
+    Ar : Series indexed (t,m,j)
+        Period-good effects (``self.Ar``).
+    beta : Series
+        Frisch elasticities, indexed by good ``j``.
+    counts : Series indexed (t,m,j)
+        Observations behind each period-good mean.
+    k, lag, nominal :
+        As in ``sdf_var``.
+    Ar_se : Series indexed (t,m,j), optional
+        Standard errors of A(r); their squares are subtracted from the
+        squares of A(r), so that sampling error is not counted as scatter.
+
+    Returns
+    -------
+    Series indexed (t,m).
+    """
+    A = Ar.unstack('j')
+    n = counts.unstack('j').reindex_like(A).fillna(0.)
+    b = pd.Series(beta).reindex(A.columns).astype(float)
+    have = A.notna() & (n>0)
+    n = n.where(have,0.)
+    A0 = A.where(have,0.)
+
+    bbar = (n*b).sum(axis=1)/n.sum(axis=1)
+    dev = n.mul(b,axis=1).sub(n.mul(bbar,axis=0))        # n_j (beta_j - bbar)
+    slope = dev.div((dev.mul(b,axis=1)).sum(axis=1),axis=0)
+    intercept = n.div(n.sum(axis=1),axis=0) - slope.mul(bbar,axis=0)
+    x = k*slope + (1. if nominal else 0.)*intercept      # weights on A
+
+    J = have.sum(axis=1)
+    noise = 0. if Ar_se is None else (Ar_se.unstack('j').reindex_like(A)**2).where(have,0.).fillna(0.)
+    s2 = ((A0**2 - noise).sum(axis=1)/(J-2).where(J>2)).clip(lower=0)
+
+    periods = pd.Index(A.index.get_level_values('t').unique()).sort_values()
+    out = pd.Series(np.nan,index=A.index,name='goods_scatter_var')
+    for (t,m) in A.index:
+        pos = periods.get_loc(t) - lag
+        if pos<0 or (periods[pos],m) not in A.index: continue
+        s = (periods[pos],m)
+        both = have.loc[(t,m)] & have.loc[s]
+        Jb = both.sum()
+        if Jb<=2: continue
+        s_ts = (A0.loc[(t,m)]*A0.loc[s])[both].sum()/(Jb-2)
+        out[(t,m)] = (s2[(t,m)]*(x.loc[(t,m)]**2).sum() + s2[s]*(x.loc[s]**2).sum()
+                      - 2*s_ts*(x.loc[(t,m)]*x.loc[s]).sum())
+    return out
+
+
+def antilog(x,var,estimator='unbiased',groups=None):
+    """Estimate exp(x) from an estimate of x with normal error of variance `var`.
+
+    Parameters
+    ----------
+    x : Series
+        Estimates of the log.
+    var : Series or float
+        Sampling variance of each estimate.
+    estimator : {'unbiased','posterior','naive','flat'}
+        - 'unbiased'  : exp(x - var/2); expectation exp(truth) given the truth.
+        - 'posterior' : posterior mean of exp(truth) under a normal prior
+                        within each group, with the prior's mean and
+                        variance taken from the data.
+        - 'naive'     : exp(x).
+        - 'flat'      : exp(x + var/2), the posterior mean under a flat prior.
+    groups : list of index level names, optional
+        Groups for the 'posterior' prior; defaults to the levels among
+        ('t','m') present in the index of x.
+
+    Returns
+    -------
+    Series
+    """
+    if estimator=='naive':
+        return np.exp(x)
+    if estimator=='unbiased':
+        return np.exp(x - var/2)
+    if estimator=='flat':
+        return np.exp(x + var/2)
+    if estimator!='posterior':
+        raise ValueError(f"Unknown estimator={estimator!r}; expected one of "
+                         "'unbiased','posterior','naive','flat'.")
+
+    var = pd.Series(var,index=x.index) if np.ndim(var)==0 else var.reindex(x.index)
+    if groups is None:
+        groups = [l for l in ('t','m') if l in x.index.names]
+    ok = np.isfinite(x) & np.isfinite(var)
+    if len(groups):
+        xg = x.where(ok).groupby(groups)
+        mu = xg.transform('mean')
+        tau2 = xg.transform('var') - var.where(ok).groupby(groups).transform('mean')
+    else:
+        mu = x.where(ok).mean()
+        tau2 = x.where(ok).var() - var.where(ok).mean()
+    tau2 = (tau2 + 0*var).clip(lower=0)
+    B = (tau2/(tau2+var)).where(var>0,1.)
+
+    return np.exp(mu + B*(x-mu) + B*var/2)
+
+
+def _pair_cov(X,lag):
+    """Covariance of x_j at t with x_k `lag` periods earlier, pooled over t.
+
+    X is an array (households, periods, goods) with NaN where a good is not
+    observed.  Each pair of goods uses the households that report both, and
+    is centered within that subsample.  Returns (C,n), n being the degrees
+    of freedom behind each entry; C is symmetrized when lag > 0.
+    """
+    N,T,J = X.shape
+    S = np.zeros((J,J))
+    n = np.zeros((J,J))
+    for t in range(lag,T):
+        A = X[:,t,:]
+        B = X[:,t-lag,:]
+        Ma = np.isfinite(A)
+        Mb = np.isfinite(B)
+        A0 = np.where(Ma,A,0.)
+        B0 = np.where(Mb,B,0.)
+        Ma = Ma.astype(float)
+        Mb = Mb.astype(float)
+        nn = Ma.T@Mb
+        with np.errstate(divide='ignore',invalid='ignore'):
+            cs = A0.T@B0 - (A0.T@Mb)*(Ma.T@B0)/nn
+        ok = nn>=2
+        S[ok] += cs[ok]
+        n[ok] += nn[ok] - 1
+    if lag:
+        S = S + S.T
+        n = n + n.T
+    with np.errstate(divide='ignore',invalid='ignore'):
+        C = np.where(n>0,S/n,np.nan)
+    return C,n
+
+
+def _panel_array(x,goods):
+    """Arrange a Series indexed (i,t,m,j) as an array (households, periods, goods)."""
+    X = x.droplevel('m').unstack('j').reindex(columns=goods)
+    households = X.index.get_level_values('i').unique()
+    periods = pd.Index(X.index.get_level_values('t').unique()).sort_values()
+    full = pd.MultiIndex.from_product([households,periods],names=['i','t'])
+    return X.reindex(full).to_numpy(dtype=float).reshape(len(households),len(periods),len(goods)),households,periods
+
+
+def cross_good_autocov(x,beta,lags=(0,1,2,3)):
+    """Autocovariances of w, and of a unit-loaded household shock, from covariances between goods.
+
+    For goods j != k,  Cov(x_j at t, x_k at t-l) = g_w(l) beta_j beta_k + g_u(l),
+    and errors idiosyncratic to a good do not enter.  The coefficients are
+    fitted by least squares across pairs of goods, weighted by the number of
+    households behind each pair.
+
+    Parameters
+    ----------
+    x : Series indexed (i,t,m,j)
+        Log expenditures net of gamma'd and of (t,m,j) means.
+    beta : Series
+        Loadings, indexed by good ``j``.
+    lags : sequence of int
+
+    Returns
+    -------
+    DataFrame indexed by lag with columns
+
+    - ``w``      : autocovariance of w, fitting beta_j beta_k alone;
+    - ``w_2``, ``u_2`` : autocovariances of w and of the unit-loaded shock,
+                   fitting both terms;
+    - ``rmse``, ``rmse_2`` : weighted root-mean-square error of the two fits;
+    - ``pairs``  : number of pairs of goods used.
+
+    A household observed in two markets in one period is not supported.
+    """
+    beta = pd.Series(beta).astype(float)
+    X,_,_ = _panel_array(x,beta.index)
+    b = beta.to_numpy()
+    j,k = np.triu_indices(b.size,1)
+    out = {}
+    for l in lags:
+        C,n = _pair_cov(X,l)
+        ok = n[j,k]>0
+        jj,kk = j[ok],k[ok]
+        y = C[jj,kk]
+        wt = n[jj,kk]
+        Z = np.column_stack([b[jj]*b[kk],np.ones(jj.size)])
+        sw = np.sqrt(wt)
+        c2 = np.linalg.lstsq(Z*sw[:,None],y*sw,rcond=None)[0]
+        c1 = (wt*y*Z[:,0]).sum()/(wt*Z[:,0]**2).sum()
+        out[l] = {'w':c1,'w_2':c2[0],'u_2':c2[1],
+                  'rmse':np.sqrt(np.average((y-c1*Z[:,0])**2,weights=wt)),
+                  'rmse_2':np.sqrt(np.average((y-Z@c2)**2,weights=wt)),
+                  'pairs':jj.size}
+    out = pd.DataFrame(out).T
+    out.index.name = 'lag'
+    return out
 #+end_src
 
 ** Predicting $y$
@@ -1533,7 +2462,7 @@ class Regression:
 
         - cov :: Per-good error-variance estimator passed to ``w_var``; one
           of 'hc0' (legacy default), 'hc1', 'hc2' (recommended), 'hc3',
-          'homoskedastic', or 'pooled'.
+          'homoskedastic', 'pooled', or 'good'.
         """
         if cov is None:
             warnings.warn(
@@ -1967,16 +2896,144 @@ class Regression:
 
 
 #+end_src
-*** Predicted \lambda
-Here we want estimates of \lambda, or the antilog of $-w$.  We have a CLT for $w$ [cite:@bai03] and an expression for the asymptotic variance of $w$, say $\hat\sigma^2$.  Accordingly, we should have $\lambda = e^{-w}\approx \E e^{-\hat w + \hat\sigma^2/2}$.
-#+begin_src python
-    def predicted_lambda(self):
-        """Expected value of minus the antilog of $w$.
-        """
-        v = self.w_se()**2
-        lhat = np.exp(-self.w + v/2)
+*** Predicted \lambda and stochastic discount factors
+The estimate of $w$ is unbiased for $-\log\lambda$, but
+$e^{-\hat w}$ is not unbiased for $\lambda$: with a normal error of
+variance $v$, $\E e^{-\hat w}=\lambda e^{v/2}$.  =predicted_lambda=
+returns $\lambda^{\text{power}}$ under the estimator asked for (see
+=antilog=).  Called with no estimator it returns what it always has,
+$e^{-\hat w+v/2}$ with the HC0 variance, which is the posterior mean
+under a flat prior and is biased /upward/ by a factor $e^{v}$ as an
+estimator of $\lambda$; that default is deprecated.
 
-        return lhat
+Given $\lambda$, the unbiased estimator $\tilde\lambda=e^{-\hat w-v/2}$
+has variance $\lambda^2(e^{v}-1)$, of which $\tilde\lambda^2(1-e^{-v})$
+is an unbiased estimate.
+
+The ratio of marginal utilities between two periods is estimated from
+the /difference/ in $\hat w$, with the correction taken from the
+variance of that difference (=sdf_var=).  Dividing one corrected level
+by another is not the same thing: the corrections cancel, leaving the
+naive ratio.
+#+begin_src python
+    def _wstage(self):
+        """Arrays of the w-stage on which the variance calculations rest."""
+        beta = self.get_beta()
+
+        if self.e3 is None: self.get_w()
+
+        return _WStage(self.e3,beta)
+
+    def pi_var(self,cov='good',centered=True,persistent=True):
+        """Sampling variance of the price index pi (see pi_var).
+
+        This, and not ``pi_se``, is the variance to use for inference on pi.
+        """
+        return pi_var(self._wstage(),None,cov=cov,centered=centered,persistent=persistent)
+
+    def predicted_lambda(self,estimator=None,power=1.,cov='good',common=True):
+        """Estimate lambda**power = exp(-power*w) for each household.
+
+        Parameters
+        ----------
+        estimator : {'unbiased','posterior','naive','flat'}, optional
+            See ``antilog``.  'unbiased' is right when lambda is averaged or
+            used as a dependent variable; 'posterior' when it is a
+            household-level prediction or a regressor.  Leaving it unset
+            returns the legacy value exp(-w + v/2) with the HC0 variance,
+            which overstates lambda on average, and raises a
+            DeprecationWarning.
+        power : float
+            Power of lambda; -1 gives its reciprocal.
+        cov : {'good','hc2'}
+            How the variance of w is estimated (see ``w_acov``).
+        common : bool
+            Include the variance from the estimated intercept, which the
+            households of a market-period share.  Ignored for 'posterior',
+            which conditions on the group mean.
+
+        Returns
+        -------
+        Series indexed (i,t,m).
+        """
+        if estimator is None:
+            if power!=1.:
+                raise ValueError("Pass an estimator to use power != 1.")
+            warnings.warn(
+                "predicted_lambda with no estimator returns exp(-w + v/2) with the "
+                "HC0 variance, which overstates lambda on average.  Pass "
+                "estimator='unbiased' (or 'posterior' for household-level "
+                "prediction); estimator='flat' with cov='hc2' is the nearest "
+                "equivalent of the old behavior.",
+                DeprecationWarning, stacklevel=2)
+            v = self.w_se(cov='hc0')**2
+            return np.exp(-self.w + v/2)
+
+        w = self.get_w()
+        v = level_var(self._wstage(),None,power=power,cov=cov,
+                      common=(common and estimator!='posterior')).reindex(w.index)
+
+        return antilog(-power*w,v,estimator).rename('lambda')
+
+    def log_sdf(self,k=1.,lag=1,nominal=False):
+        """Log of each household's SDF between `lag` periods earlier and now.
+
+        ``-k*(w_t - w_s)``; with ``nominal=True`` the change in the price
+        index pi is subtracted, which is the SDF that prices a return
+        measured in money.  ``k`` maps the estimated w into the units of the
+        true one (beta is identified only up to scale) and is for the user
+        to supply.
+        """
+        return log_sdf(self.get_w(),k=k,lag=lag,pi=self.get_pi() if nominal else None)
+
+    def sdf_var(self,k=1.,lag=1,nominal=False,cov='good',persistent=True,parts=False):
+        """Sampling variance of the log SDF of each household (see sdf_var)."""
+        return sdf_var(self._wstage(),None,k=k,lag=lag,nominal=nominal,cov=cov,
+                       persistent=persistent,parts=parts)
+
+    def sdf_mean_var(self,k=1.,lag=1,nominal=False,cov='good',persistent=True):
+        """Sampling variance of the mean log SDF of each market-period (see sdf_mean_var)."""
+        return sdf_mean_var(self._wstage(),None,k=k,lag=lag,nominal=nominal,cov=cov,
+                            persistent=persistent)
+
+    def sdf(self,k=1.,lag=1,nominal=False,estimator='unbiased',cov='good',persistent=True):
+        """Each household's stochastic discount factor between `lag` periods earlier and now.
+
+        The antilog of ``log_sdf``, corrected according to ``estimator``
+        (see ``antilog``) with the variance from ``sdf_var``.  'unbiased'
+        has expectation equal to the true ratio for each household, so
+        sample moments of it (as in an Euler equation) are unbiased for the
+        moments of the truth; 'naive' overstates them by exp(variance/2).
+
+        Returns
+        -------
+        Series indexed (i,t,m), dated at the later period.
+        """
+        x = self.log_sdf(k=k,lag=lag,nominal=nominal)
+        P = self.sdf_var(k=k,lag=lag,nominal=nominal,cov=cov,persistent=persistent,parts=True)
+        v = P['own'] if estimator=='posterior' else P['own'] + P['common']
+
+        return antilog(x,v.reindex(x.index),estimator).rename('sdf')
+
+    def cross_good_autocov(self,lags=(0,1,2,3)):
+        """Autocovariances of w free of good-specific error (see cross_good_autocov)."""
+        beta = self.get_beta()
+        x = (self.y - self.get_gamma_d().reindex(self.y.index)).dropna()
+        x = x - x.groupby(['t','m','j']).transform('mean')
+
+        return cross_good_autocov(x,beta,lags=lags)
+
+    def split_goods_check(self,k=1.,lag=0,splits=100,seed=0):
+        """Placebo test of the variance of w and of the antilog correction (see split_goods_check)."""
+        return split_goods_check(self._wstage(),None,k=k,lag=lag,splits=splits,seed=seed)
+
+    def goods_scatter_var(self,k=1.,lag=1,nominal=False):
+        """Variance of the mean log SDF implied by the scatter of A(r) (see goods_scatter_var)."""
+        beta = self.get_beta()
+        Ar = self.get_Ar()
+        counts = self.e3.groupby(['t','m','j']).count()
+
+        return goods_scatter_var(Ar,beta,counts,k=k,lag=lag,nominal=nominal,Ar_se=self.Ar_se)
 #+end_src
 *** Average Estimator of =w=
 It's possible to estimate =w= without first estimating \beta, etc. or using factor analysis.  We simply compute =Mpdy= (residuals from the SUR regression), then compute the mean across $j$ for every $(i,t,m)$.  The defect in this simple plan is that it relies on all households reporting positive expenditures for the same number of goods.  Still, this may not matter than much in practice.  It should be more efficient to weight by the reciprocal of the standard deviation of errors for each good, using a GLS sort of logic; this is made an option.
@@ -2940,5 +3997,385 @@ if __name__=='__main__':
     test_w_cov_all_saturated_is_nan_not_inf()
     test_min_goods_invariance_for_jc_ge_2()
     test_min_goods_rejected_for_residual_estimators()
+    print("ok")
+#+end_src
+** Tests for SDFs, \lambda and the variance of \pi
+These check the estimators of the section on what $\pi$ and $w$ identify
+against simulated panels with known welfare weights (=cfe.dgp=).  The
+simulations here are small, to keep the suite quick; the full Monte
+Carlo evidence is recorded in the project ledger.
+#+begin_src python :tangle ../cfe/test/test_sdf.py
+import warnings
+import numpy as np
+import pandas as pd
+import pytest
+from cfe import dgp
+import cfe.regression as rgsn
+from cfe.regression import (Mpi, estimate_w, estimate_pi, w_var, w_cov, w_acov, pi_var,
+                            sdf_var, sdf_mean_var, level_var, log_sdf, antilog,
+                            cross_good_autocov, goods_scatter_var)
+
+
+def _stage(y, beta):
+    """The w-stage with beta known: good means out, then estimate_w and estimate_pi."""
+    gamma_d = y.groupby('j').transform('mean')
+    w, Ar, Ar_se, e3 = estimate_w(Mpi(y - gamma_d), beta, solver='closed_form')
+    pi, pi_se, e4 = estimate_pi(y, beta, w, Ar, gamma_d)
+    return w, pi, pi_se, e3
+
+
+def _design(N=120, T=3, J=8, p_obs=0.6, seed=7):
+    rng = np.random.default_rng(seed)
+    beta = np.linspace(0.4, 1.3, J)
+    w = dgp.welfare_panel(N, T, var=0.3, rho=0.25, wbar=rng.normal(0, 0.2, T), rng=rng)
+    obs = rng.random((N, T, J)) < p_obs
+    return dict(beta=beta, w=w, pi=rng.normal(0, 0.2, T), obs=obs)
+
+
+def test_closed_form_matches_lsqr():
+    D = _design(N=60)
+    y, d, truth = dgp.frisch_panel(**D, sd_e=0.5, rng=1)
+    # A second market, so that there is more than one intercept per period.
+    y2 = y.rename(index={'M': 'B'}, level='m').rename(index=lambda i: i + 1000, level='i')
+    y = pd.concat([y, y2 + 0.3]).sort_index()
+    y0 = Mpi(y - y.groupby('j').transform('mean'))
+    A = estimate_w(y0, truth['beta'])
+    B = estimate_w(y0, truth['beta'], solver='closed_form')
+    for a, b in zip(A, B):
+        assert a.index.equals(b.index)
+        assert np.allclose(a.to_numpy(), b.to_numpy(), atol=1e-8, equal_nan=True)
+    with pytest.raises(ValueError):
+        estimate_w(y0, truth['beta'], solver='nope')
+
+
+def test_variances_match_simulation():
+    """Level, change, intercept and mean-SDF variances against redrawn errors."""
+    D = _design()
+    J = D['beta'].size
+    kw = dict(sd_e=np.linspace(0.4, 0.7, J), rho_e=0.5)
+    y, d, truth = dgp.frisch_panel(**D, Omega=np.zeros((J, J)), rng=0)
+    beta = truth['beta']
+    w0, pi0, _, _ = _stage(y, beta)
+
+    R, k = 100, 1.2
+    keys = ('w', 'pi', 'pi_se2', 'v', 'pv', 'dv', 'dv_indep', 'mv')
+    out = {key: [] for key in keys}
+    for s in range(R):
+        y, d, truth = dgp.frisch_panel(**D, **kw, rng=100 + s)
+        w, pi, pi_se, e3 = _stage(y, beta)
+        assert w.index.equals(w0.index)
+        W = rgsn._WStage(e3, beta)
+        out['w'].append((w - w0).to_numpy())
+        out['pi'].append((pi - pi0).to_numpy())
+        out['pi_se2'].append((pi_se**2).to_numpy())
+        out['v'].append(level_var(W, None).to_numpy())
+        out['pv'].append(pi_var(W, None).to_numpy())
+        out['dv'].append(sdf_var(W, None, k=k).to_numpy())
+        out['dv_indep'].append(sdf_var(W, None, k=k, persistent=False).to_numpy())
+        out['mv'].append(sdf_mean_var(W, None, k=k, nominal=True).to_numpy())
+    S = {key: np.array(val) for key, val in out.items()}
+
+    # Levels of w.
+    mc = S['w'].var(axis=0, ddof=1)
+    assert abs(np.nanmean(S['v'])/mc.mean() - 1) < 0.10
+
+    # Changes in w: persistence matters, and is accounted for.
+    prev = rgsn._lag_rows(w0.index, 1)
+    rows = np.flatnonzero(prev >= 0)
+    derr = -k*(S['w'][:, rows] - S['w'][:, prev[rows]])
+    mcd = derr.var(axis=0, ddof=1).mean()
+    assert abs(np.nanmean(S['dv'][:, rows])/mcd - 1) < 0.10
+    assert np.nanmean(S['dv_indep'][:, rows])/mcd > 1.15
+    dv = S['dv'][:, rows]
+    cover = (np.abs(derr) < 1.96*np.sqrt(dv))[np.isfinite(dv)].mean()
+    assert 0.93 < cover < 0.97
+
+    # The intercept: pi_var is right, pi_se is far too small.
+    sd2 = S['pi'].var(axis=0, ddof=1).mean()
+    assert abs(np.sqrt(sd2/S['pv'].mean()) - 1) < 0.15
+    assert sd2/S['pi_se2'].mean() > 4
+
+    # Market-period mean of the nominal log SDF.
+    tm = rgsn._WStage(e3, beta).tm
+    dpi = S['pi'][:, tm[rows]] - S['pi'][:, tm[prev[rows]]]
+    mcs, est = [], []
+    for g in np.unique(tm[rows]):
+        m = (derr - dpi)[:, tm[rows] == g].mean(axis=1)
+        mcs.append(m.var(ddof=1))
+        est.append(S['mv'][:, g].mean())
+    assert abs(np.sqrt(np.mean(mcs)/np.mean(est)) - 1) < 0.20
+
+
+def test_pi_var_homoskedastic_is_least_squares():
+    D = _design()
+    y, d, truth = dgp.frisch_panel(**D, sd_e=0.5, rng=3)
+    beta = truth['beta']
+    w, pi, pi_se, e3 = _stage(y, beta)
+    V = w_cov(e3, beta)
+    raw = pi_var(e3, beta, cov='homoskedastic', centered=False)
+    assert np.allclose(raw.to_numpy(), (V.sigma2*V.V22).reindex(raw.index).to_numpy())
+    centered = pi_var(e3, beta, cov='homoskedastic')
+    assert (centered < raw).all()
+    assert raw.index.names == ['t', 'm']
+    # Three periods of similar size: centering removes about a third.
+    assert np.allclose(centered/raw, 2/3, atol=0.05)
+    # With equal variances the per-good estimator agrees closely.
+    good = pi_var(e3, beta, cov='good', persistent=False)
+    assert np.allclose(good/centered, 1, atol=0.10)
+    with pytest.raises(ValueError):
+        pi_var(e3, beta, cov='nope')
+
+
+def test_nominal_common_part_cancels():
+    """With every good observed U is the same for all cells, and at k=1/U the
+    errors of pi and of the common part of w offset exactly."""
+    D = _design(p_obs=1.1)
+    y, d, truth = dgp.frisch_panel(**D, sd_e=0.5, rng=4)
+    beta = truth['beta']
+    w, pi, pi_se, e3 = _stage(y, beta)
+    k = float((beta**2).sum()/beta.sum())
+    P = sdf_var(e3, beta, k=k, nominal=True, parts=True).dropna()
+    Q = sdf_var(e3, beta, k=k, nominal=False, parts=True).dropna()
+    assert len(P) and np.allclose(P['common'], 0, atol=1e-12)
+    assert (Q['common'] > 0).all()
+    assert np.allclose(P['own'], Q['own'])
+    # The variance of the sum is the sum of the parts.
+    tot = sdf_var(e3, beta, k=k, nominal=False).dropna()
+    assert np.allclose(tot, Q['own'] + Q['common'])
+
+
+def test_w_var_good_option():
+    D = _design()
+    y, d, truth = dgp.frisch_panel(**D, sd_e=0.5, rng=5)
+    beta = truth['beta']
+    w, pi, pi_se, e3 = _stage(y, beta)
+    v = w_var(e3, beta, cov='good')
+    assert np.allclose(v.to_numpy(), w_acov(e3, beta, lag=0, cov='good').to_numpy(), equal_nan=True)
+    # Equal variances: close to the homoskedastic estimator.
+    h = w_var(e3, beta, cov='homoskedastic').reindex(v.index)
+    assert abs((v/h).mean() - 1) < 0.05
+    # The engine's hc2 at lag zero is w_var's hc2.
+    a = w_acov(e3, beta, lag=0, cov='hc2')
+    b = w_var(e3, beta, cov='hc2').reindex(a.index)
+    assert np.allclose(a.to_numpy(), b.to_numpy(), equal_nan=True)
+    # hc2 makes the variance of a difference a sum of squares, never negative.
+    P = sdf_var(e3, beta, cov='hc2', parts=True)['own'].dropna()
+    assert (P >= 0).all()
+    with pytest.raises(ValueError):
+        w_acov(e3, beta, cov='nope')
+
+
+def test_log_sdf():
+    idx = pd.MultiIndex.from_tuples([(1, 2010, 'A'), (1, 2012, 'A'), (1, 2015, 'A'),
+                                     (2, 2010, 'A'), (2, 2015, 'A'), (3, 2012, 'A')],
+                                    names=['i', 't', 'm'])
+    w = pd.Series([0., 1., 3., 2., 2.5, 0.], index=idx)
+    pi = pd.Series([0.1, 0.2, 0.6], index=pd.MultiIndex.from_tuples(
+        [(2010, 'A'), (2012, 'A'), (2015, 'A')], names=['t', 'm']))
+    x = log_sdf(w, k=2.)
+    assert x.index.equals(w.index)
+    # Lags count periods of the panel, whatever their labels.
+    assert np.allclose(x.to_numpy(), [np.nan, -2., -4., np.nan, np.nan, np.nan], equal_nan=True)
+    x2 = log_sdf(w, k=2., lag=2)
+    assert np.allclose(x2.to_numpy(), [np.nan, np.nan, -6., np.nan, -1., np.nan], equal_nan=True)
+    n = log_sdf(w, k=2., pi=pi)
+    assert np.allclose(n.to_numpy(), [np.nan, -2.1, -4.4, np.nan, np.nan, np.nan], equal_nan=True)
+    dup = pd.Series([0., 1.], index=pd.MultiIndex.from_tuples(
+        [(1, 0, 'A'), (1, 0, 'B')], names=['i', 't', 'm']))
+    with pytest.raises(ValueError):
+        log_sdf(dup)
+
+
+def test_antilog():
+    rng = np.random.default_rng(11)
+    n = 20000
+    idx = pd.MultiIndex.from_arrays([np.arange(n), np.repeat([0, 1], n//2), np.repeat('M', n)],
+                                    names=['i', 't', 'm'])
+    x = pd.Series(np.where(np.arange(n) < n//2, 0.2, -0.3) + rng.normal(0, np.sqrt(0.3), n), index=idx)
+    v = pd.Series(rng.choice([0.05, 0.15, 0.4], n), index=idx)
+    xhat = x + rng.normal(0, 1, n)*np.sqrt(v)
+
+    assert np.allclose(antilog(xhat, v, 'naive'), np.exp(xhat))
+    assert np.allclose(antilog(xhat, v, 'unbiased'), np.exp(xhat - v/2))
+    assert np.allclose(antilog(xhat, v, 'flat'), np.exp(xhat + v/2))
+    with pytest.raises(ValueError):
+        antilog(xhat, v, 'nope')
+
+    truth = np.exp(x)
+    unb, post, naive = (antilog(xhat, v, e) for e in ('unbiased', 'posterior', 'naive'))
+    # Unbiased given the truth; the naive antilog is not.
+    assert abs((unb/truth).mean() - 1) < 0.01
+    assert (naive/truth).mean() > 1.08
+    # The posterior mean predicts: right on average, slope one, smallest error.
+    assert abs(post.mean()/truth.mean() - 1) < 0.02
+    assert abs(np.polyfit(post, truth, 1)[0] - 1) < 0.03
+    assert np.polyfit(unb, truth, 1)[0] < 0.85
+    rmse = lambda e: np.sqrt(((e - truth)**2).mean())
+    assert rmse(post) < rmse(unb) < rmse(naive)
+    # With no error the posterior mean is the antilog.
+    assert np.allclose(antilog(x, 0*v, 'posterior'), np.exp(x))
+    # A scalar variance and an index without (t,m) are accepted.
+    flat = pd.Series(xhat.to_numpy())
+    assert np.isfinite(antilog(flat, 0.2, 'posterior')).all()
+
+
+def test_cross_good_autocov_recovers_known_values():
+    rng = np.random.default_rng(13)
+    N, T, J = 1500, 3, 8
+    beta = np.linspace(0.4, 1.3, J)
+    w = dgp.welfare_panel(N, T, var=0.3, rho=0.25, rng=rng)
+    for u_var in (0., 0.10):
+        u = rng.normal(0, np.sqrt(u_var), (N, T))
+        y, d, truth = dgp.frisch_panel(beta, w, u=u, p_obs=0.6, sd_e=0.5, rho_e=0.5, rng=rng)
+        x = y - y.groupby(['t', 'm', 'j']).transform('mean')
+        C = cross_good_autocov(x, truth['beta'], lags=(0, 1))
+        assert abs(C.loc[0, 'w_2'] - 0.30) < 0.04
+        assert abs(C.loc[1, 'w_2'] - 0.075) < 0.04
+        assert abs(C.loc[0, 'u_2'] - u_var) < 0.03
+        assert abs(C.loc[1, 'u_2']) < 0.03
+        assert C.loc[0, 'pairs'] == J*(J - 1)/2
+        if u_var == 0:
+            # Errors specific to a good, however persistent, do not enter.
+            assert abs(C.loc[0, 'w'] - 0.30) < 0.02
+            assert abs(C.loc[1, 'w'] - 0.075) < 0.02
+
+
+def test_split_goods_check():
+    """The placebo passes when the assumptions hold and shows it when they do not."""
+    D = _design(N=400, J=8, p_obs=0.7)
+    J = D['beta'].size
+    sds = np.linspace(0.4, 0.7, J)
+    y, d, truth = dgp.frisch_panel(**D, sd_e=sds, rho_e=0.5, rng=21)
+    beta = truth['beta']
+    w, pi, pi_se, e3 = _stage(y, beta)
+    k = 1.0
+    T = rgsn.split_goods_check(e3, beta, k=k, splits=30, seed=1)
+    a = T.loc['all']
+    assert list(T.columns) == ['cells', 'var_ratio', 'coverage', 'kurtosis', 'antilog', 'antilog_se',
+                               'naive', 'naive_se', 'outliers', 'antilog_bulk', 'antilog_bulk_se',
+                               'naive_bulk', 'naive_bulk_se']
+    assert abs(a['var_ratio'] - 1) < 0.07
+    assert 0.93 < a['coverage'] < 0.97
+    assert abs(a['kurtosis'] - 3) < 0.5
+    assert abs(a['antilog'] - 1) < max(3*a['antilog_se'], 0.02)
+    assert abs(a['antilog_bulk'] - 1) < max(3*a['antilog_bulk_se'], 0.02)
+    assert a['naive'] > 1.10
+    assert a['outliers'] < 0.001
+    # Across periods, with persistent errors accounted for.
+    T1 = rgsn.split_goods_check(e3, beta, k=k, lag=1, splits=30, seed=1)
+    assert abs(T1.loc['all', 'var_ratio'] - 1) < 0.08
+    assert T1.loc['all', 'cells'] < a['cells']
+
+    # Gross errors in a few reports: the variance is still right, the tails
+    # are not, and the check says so.
+    y, d, truth = dgp.frisch_panel(**D, sd_e=sds, mix_good=(0.03, 12.), rng=22)
+    w, pi, pi_se, e3 = _stage(y, beta)
+    T2 = rgsn.split_goods_check(e3, beta, k=k, splits=30, seed=1).loc['all']
+    assert abs(T2['var_ratio'] - 1) < 0.10
+    assert T2['kurtosis'] > 4.5
+    assert T2['outliers'] > 0.002
+
+
+def test_goods_scatter_var():
+    rng = np.random.default_rng(17)
+    J, k = 9, 1.2
+    beta = pd.Series(np.linspace(0.4, 1.3, J), index=pd.Index(['g%d' % j for j in range(J)], name='j'))
+    idx = pd.MultiIndex.from_product([[0, 1], ['M'], beta.index], names=['t', 'm', 'j'])
+    A = pd.Series(rng.normal(0, 0.1, 2*J), index=idx)
+    counts = pd.Series(50., index=idx)
+    v = goods_scatter_var(A, beta, counts, k=k)
+    assert np.isnan(v[(0, 'M')])
+    b = beta.to_numpy()
+    c = (b - b.mean())/((b - b.mean())**2).sum()             # weights of the slope
+    a0, a1 = A.xs(0, level='t').to_numpy(), A.xs(1, level='t').to_numpy()
+    want = k**2*(c**2).sum()*((a0**2).sum() + (a1**2).sum() - 2*(a0*a1).sum())/(J - 2)
+    assert np.isclose(v[(1, 'M')], want)
+    # The intercept's weights sum to one, the slope's to zero: adding the
+    # intercept changes the answer.
+    vn = goods_scatter_var(A, beta, counts, k=k, nominal=True)
+    p = 1/J - b.mean()*c
+    x = k*c + p
+    want = (x**2).sum()*((a0**2).sum() + (a1**2).sum() - 2*(a0*a1).sum())/(J - 2)
+    assert np.isclose(vn[(1, 'M')], want)
+    # Sampling error in A(r) is not scatter.
+    se = pd.Series(0.05, index=idx)
+    vs = goods_scatter_var(A, beta, counts, k=k, Ar_se=se)
+    want = k**2*(c**2).sum()*((a0**2).sum() + (a1**2).sum() - 2*J*0.05**2 - 2*(a0*a1).sum())/(J - 2)
+    assert np.isclose(vs[(1, 'M')], want) and vs[(1, 'M')] < v[(1, 'M')]
+    assert (goods_scatter_var(A, beta, counts, k=k, Ar_se=pd.Series(10., index=idx)).dropna() >= 0).all()
+
+
+def test_regression_methods():
+    D = _design(N=150)
+    y, d, truth = dgp.frisch_panel(**D, sd_e=0.5, rho_e=0.3, rng=9)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        r = rgsn.Regression(y=y, d=d, w_solver='closed_form')
+        r.get_pi()
+        r0 = rgsn.Regression(y=y, d=d)
+        r0.get_pi()
+    # The solver changes nothing that is estimated.
+    assert np.allclose(r.w, r0.w, atol=1e-8)
+    assert np.allclose(r.pi, r0.pi, atol=1e-8)
+    assert np.allclose(r.pi_se, r0.pi_se, atol=1e-8)
+
+    k = 1.2
+    x = r.log_sdf(k=k)
+    xn = r.log_sdf(k=k, nominal=True)
+    assert x.index.equals(r.w.index)
+    first = x.index.get_level_values('t') == 0
+    assert x[first].isna().all() and x[~first].notna().mean() > 0.9
+    tm = x.index.droplevel('i')
+    dpi = pd.Series(r.pi.reindex(tm).to_numpy(), index=x.index).groupby('i').diff()
+    assert np.allclose((x - xn).dropna(), dpi.reindex((x - xn).dropna().index))
+
+    P = r.sdf_var(k=k, parts=True)
+    v = r.sdf_var(k=k)
+    assert np.allclose(v.dropna(), (P['own'] + P['common']).dropna())
+    assert np.allclose(r.sdf(k=k, estimator='naive').dropna(), np.exp(x).dropna())
+    assert np.allclose(r.sdf(k=k).dropna(), np.exp(x - v/2).dropna())
+    post = r.sdf(k=k, estimator='posterior').dropna()
+    assert post.var() < r.sdf(k=k, estimator='naive').dropna().var()
+    assert r.sdf(k=k, nominal=True).notna().sum() == v.notna().sum()
+
+    assert (r.pi_var() > r.pi_se**2).all()
+    assert r.sdf_mean_var(k=k, nominal=True).index.names == ['t', 'm']
+    assert r.goods_scatter_var(k=k).notna().sum() == 2
+    assert 'all' in r.split_goods_check(k=k, splits=5).index
+    assert np.allclose(r.w_se(cov='good')**2, w_var(r.e3, r.beta, cov='good'), equal_nan=True)
+    C = r.cross_good_autocov(lags=(0, 1))
+    assert C.loc[0, 'w'] > C.loc[1, 'w'] > 0
+
+    # predicted_lambda: the old value survives behind a warning.
+    with pytest.warns(DeprecationWarning):
+        old = r.predicted_lambda()
+    assert np.allclose(old.dropna(), np.exp(-r.w + w_var(r.e3, r.beta, cov='hc0')/2).dropna())
+    with pytest.raises(ValueError):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            r.predicted_lambda(power=2.)
+    lam = r.predicted_lambda('unbiased')
+    inv = r.predicted_lambda('unbiased', power=-1)
+    vl = level_var(r.e3, r.beta)
+    assert np.allclose(lam.dropna(), np.exp(-r.w - vl/2).dropna())
+    assert np.allclose(inv.dropna(), np.exp(r.w - vl/2).dropna())
+    assert (lam.dropna() < np.exp(-r.w)[lam.notna()]).all()
+    # Corrected levels do not make a corrected ratio.
+    assert np.allclose(r.predicted_lambda('unbiased', common=False).dropna(),
+                       np.exp(-r.w - w_var(r.e3, r.beta, cov='good')/2).dropna())
+
+
+if __name__ == '__main__':
+    test_closed_form_matches_lsqr()
+    test_variances_match_simulation()
+    test_pi_var_homoskedastic_is_least_squares()
+    test_nominal_common_part_cancels()
+    test_w_var_good_option()
+    test_log_sdf()
+    test_antilog()
+    test_cross_good_autocov_recovers_known_values()
+    test_split_goods_check()
+    test_goods_scatter_var()
+    test_regression_methods()
     print("ok")
 #+end_src
