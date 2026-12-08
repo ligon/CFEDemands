@@ -2578,7 +2578,12 @@ def expenditures(N, T, M, n, k, beta, mu_phi=0, sigma_phi=0., mu_eps=0, sigma_ep
     The weights in each index sum to one, so a uniform change in prices
     moves both one for one: $\hat w$ is the welfare weight in real terms
     and $\hat\pi$ carries the price level.  =implied_indices= computes
-    the two indices.
+    the two indices.  The expressions are exact when every household
+    reports every good.  When goods are missing, the weights that apply to
+    a household are those of the goods it reports, and $Q$ and $\hat\pi$
+    are what holds on average (with relative price changes of standard
+    deviation 0.1 and 60% of goods reported, $\sigma\hat w-w$ varies
+    across households with a standard deviation near 0.02).
 
 #+name: dgp_panel
 #+BEGIN_SRC python :results silent :exports code :tangle ../cfe/dgp.py
@@ -2618,7 +2623,9 @@ def implied_indices(beta, logp, sigma=1., weights=None):
     With true elasticities ``beta/sigma`` and log prices ``logp`` (T x J),
     the fitted welfare weights satisfy ``sigma*w_hat = w - Q`` and the fitted
     intercept is ``Pi``.  ``weights`` are the goods' shares of observations
-    (equal if omitted).  Returns ``(Q, Pi)``, each of length T.
+    (equal if omitted).  Exact when every household reports every good;
+    otherwise what holds on average over households.  Returns ``(Q, Pi)``,
+    each of length T.
     """
     beta = np.asarray(beta, dtype=float)
     logp = np.asarray(logp, dtype=float)
@@ -2669,7 +2676,8 @@ def frisch_panel(beta, w, logp=None, pi=None, A=None, alpha=None, u=None,
     mix, mix_good : (share, ratio), optional
         Contamination.  A share of household-periods (``mix``) or of single
         observations (``mix_good``) have transitory errors with ``ratio``
-        times the variance of the rest; the overall variance is unchanged.
+        times the overall variance, and the rest correspondingly less, so
+        that the overall variance is unchanged (``share*ratio < 1``).
         Unlike the t distribution this leaves every moment finite, so that
         the mean of an antilog exists.
     e : array (N, T, J), optional
@@ -2695,26 +2703,26 @@ def frisch_panel(beta, w, logp=None, pi=None, A=None, alpha=None, u=None,
     vals, vecs = np.linalg.eigh(np.asarray(Omega, dtype=float))
     L = vecs*np.sqrt(np.clip(vals, 0, None))
 
-    perm = rng.normal(size=(N, 1, J))@L.T
-    trans = rng.normal(size=(N, T, J))@L.T
-    if tail_df is not None:
-        trans = trans*np.sqrt((tail_df - 2)/rng.chisquare(tail_df, size=(N, T, 1)))
-    if tail_df_good is not None:
-        trans = trans*np.sqrt((tail_df_good - 2)/rng.chisquare(tail_df_good, size=(N, T, J)))
-    for m, shape in ((mix, (N, T, 1)), (mix_good, (N, T, J))):
-        if m is not None:
-            share, ratio = m
-            low = (1 - share*ratio)/(1 - share)
-            if not low > 0:
-                raise ValueError("Contamination needs share*ratio < 1.")
-            trans = trans*np.sqrt(np.where(rng.random(shape) < share, ratio, low))
-    rho_e = np.broadcast_to(np.asarray(rho_e, dtype=float), (J,))
-    if e is None:
-        e = np.sqrt(rho_e)*perm + np.sqrt(1 - rho_e)*trans
-    else:
+    if e is not None:
         e = np.asarray(e, dtype=float)
         if e.shape != (N, T, J):
             raise ValueError("e must have shape (N, T, J).")
+    else:
+        perm = rng.normal(size=(N, 1, J))@L.T
+        trans = rng.normal(size=(N, T, J))@L.T
+        if tail_df is not None:
+            trans = trans*np.sqrt((tail_df - 2)/rng.chisquare(tail_df, size=(N, T, 1)))
+        if tail_df_good is not None:
+            trans = trans*np.sqrt((tail_df_good - 2)/rng.chisquare(tail_df_good, size=(N, T, J)))
+        for m, shape in ((mix, (N, T, 1)), (mix_good, (N, T, J))):
+            if m is not None:
+                share, ratio = m
+                low = (1 - share*ratio)/(1 - share)
+                if not low > 0:
+                    raise ValueError("Contamination needs share*ratio < 1.")
+                trans = trans*np.sqrt(np.where(rng.random(shape) < share, ratio, low))
+        rho_e = np.broadcast_to(np.asarray(rho_e, dtype=float), (J,))
+        e = np.sqrt(rho_e)*perm + np.sqrt(1 - rho_e)*trans
 
     y = beta[None, None, :]*w[:, :, None] + e
     if logp is not None: y = y + ((1 - beta)[None, :]*np.asarray(logp, dtype=float))[None, :, :]
