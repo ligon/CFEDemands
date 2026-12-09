@@ -1385,22 +1385,28 @@ class _WStage:
             return self._gamma[lag]
         rows,p = self.pairs(lag)
         J = self.obs.shape[1]
-        common = self.obs[rows] & self.obs[p]
-        prod = self.e[rows]*self.e[p]/np.sqrt(self.dof[rows]*self.dof[p])
-        lev = (1-self.h[rows])*(1-self.h[p])
         G = np.zeros((J,J))
         g = np.zeros(J)
-        diag = np.arange(J)
-        chunk = max(1,int(4e6/J**2))
+        chunk = max(1,int(4e6/J))
         for s in range(0,len(rows),chunk):
-            c = common[s:s+chunk].astype(float)
+            r,q = rows[s:s+chunk],p[s:s+chunk]
+            c = (self.obs[r] & self.obs[q]).astype(float)
+            y = c*self.e[r]*self.e[q]/np.sqrt(self.dof[r]*self.dof[q])
             # M_c,jk M_c',jk = (a_cj a_c'j)(beta_k^2) for j != k, since
-            # M_c,jk = -beta_j beta_k/d_c = -a_cj beta_k.
-            X = (self.a[rows[s:s+chunk]]*self.a[p[s:s+chunk]])[:,:,None]*(self.b**2)[None,None,:]
-            X[:,diag,diag] = lev[s:s+chunk]
-            X = X*c[:,:,None]*c[:,None,:]
-            G += np.einsum('pjk,pjl->kl',X,X)
-            g += np.einsum('pjk,pj->k',X,prod[s:s+chunk]*c)
+            # M_c,jk = -beta_j beta_k/d_c = -a_cj beta_k.  So over the
+            # goods common to the pair its equations have the matrix
+            # X = u B' + diag(D), with u_j = a_cj a_c'j, B_k = beta_k^2 and
+            # D_j = (1-h_cj)(1-h_c'j) - u_j B_j, and
+            # X'X = (u'u) B B' + B (u*D)' + (u*D) B' + diag(D^2),
+            # X'y = B (u'y) + D*y: sums over pairs of these need no array
+            # of pairs by goods by goods.
+            u = c*self.a[r]*self.a[q]
+            B = c*(self.b**2)[None,:]
+            D = c*(1-self.h[r])*(1-self.h[q]) - u*B
+            Bu = B*np.sqrt((u**2).sum(axis=1))[:,None]
+            BD = B.T@(u*D)
+            G += Bu.T@Bu + BD + BD.T + np.diag((D**2).sum(axis=0))
+            g += B.T@(u*y).sum(axis=1) + (D*y).sum(axis=0)
         g = np.linalg.lstsq(G,g,rcond=None)[0] if len(rows) else np.zeros(J)
         if lag==0:
             g = np.maximum(g,0.)
@@ -1568,7 +1574,19 @@ def pi_var(e,beta,cov='good',centered=True,persistent=True):
         if centered:
             v = v - (W.by_market(W.m)**2/np.maximum(W.obs.sum(axis=0),1)).sum(axis=1)
         v = W.sigma2*v
-    elif cov in ('good','hc2'):
+    elif cov=='good':
+        # The error is V22 times sum_j (sum_{c in tm} m_cj eps_cj - M_j epsbar_j),
+        # M_j being the sum of m_cj over the market-period and the last
+        # term present when centered.  Cells of a market-period belong to
+        # different households, so the first term has variance
+        # sum_cj m_cj^2 gamma_j(0), and the rest is what ``centering_var``
+        # gives.  This is ``linear_var`` applied to each market-period, as
+        # below for 'hc2', in one pass over the cells.
+        v = W.by_market(W.m**2)@W.gamma(0)
+        if centered:
+            _,_,M,H = W.centering(persistent)
+            v = v + W.centering_var(-M,H,persistent)
+    elif cov=='hc2':
         lags = range(1,W.periods) if (centered and persistent) else ()
         v = np.array([W.linear_var(np.where((W.tm==g)[:,None],W.m,0.),cov,lags,centered) for g in range(K)])
     else:
@@ -4862,6 +4880,34 @@ def test_goods_scatter_var():
     few[(0, 'M', 'g0')] = 1e-6
     base = goods_scatter_var(A, beta, few, k=k)[(1, 'M')]
     assert np.isclose(goods_scatter_var(wild, beta, few, k=k)[(1, 'M')], base, rtol=1e-6)
+
+
+def test_shortcuts_are_what_they_abbreviate():
+    """gamma solves the equations of its docstring, built here pair by pair;
+    pi_var's single pass is linear_var applied to each market-period."""
+    y, beta = _exact_panel(N=25)
+    e3 = _stage(y + np.random.default_rng(0).normal(0, 0.5, len(y)), beta)[3]
+    W = rgsn._WStage(e3, beta)
+    J, b = len(beta), W.b
+    for lag in range(W.periods):
+        G, g = np.zeros((J, J)), np.zeros(J)
+        for c, c1 in zip(*W.pairs(lag)):
+            Mc, M1 = (np.where(np.outer(o, o), np.eye(J) - np.outer(b, b)/(o@b**2), 0.)
+                      for o in (W.obs[c], W.obs[c1]))
+            both = W.obs[c] & W.obs[c1]
+            X = Mc*M1*both[:, None]                          # row j: E e_cj e_c'j, for j common
+            G += X.T@X
+            g += X.T@(both*W.e[c]*W.e[c1]/np.sqrt(W.dof[c]*W.dof[c1]))
+        sol = np.linalg.lstsq(G, g, rcond=None)[0]
+        sol = np.maximum(sol, 0.) if lag == 0 else np.clip(sol, -W.gamma(0), W.gamma(0))
+        assert np.allclose(W.gamma(lag), sol, rtol=1e-8, atol=1e-12)
+    assert (W.gamma(0) > 0).all() and (W.gamma(1) != 0).all()
+
+    for centered, persistent in ((True, True), (True, False), (False, True)):
+        lags = range(1, W.periods) if (centered and persistent) else ()
+        loop = np.array([W.linear_var(np.where((W.tm == g)[:, None], W.m, 0.), 'good', lags, centered)
+                         for g in range(len(W.markets))])
+        assert np.allclose(pi_var(W, None, centered=centered, persistent=persistent), W.v22**2*loop, rtol=1e-10)
 
 
 def test_edge_cases():
