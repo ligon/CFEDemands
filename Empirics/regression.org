@@ -1224,6 +1224,26 @@ on the use.
   little; because the antilog is convex that is enough, in a group of a
   few hundred, to bias the mean of the predictions upward and to take the
   slope of truth on prediction a percent or two below one.
+
+  The prediction is only as good as the normal prior.  In simulation,
+  for $\lambda$ with about five goods a household, a prior that is right
+  gives predictions whose mean is that of the truth and a slope of truth
+  on prediction of one within groups.  With $x$ skewed to the left by
+  0.7, which is about what $\log\lambda$ shows within waves in the sample
+  this was written for, the largest values are shrunk too little:
+  predictions in the top tenth run 11% above the truth, the slope is 0.88
+  and the mean 1.01, though the root-mean-square error is still a quarter
+  below the unbiased antilog's.  Skewed to the left by 1.4 the figures are
+  22% and 0.79.  Skewed to the right by 1.4 the slope is 1.45, the mean
+  0.97, and the root-mean-square error exceeds the naive antilog's.  So
+  look at the skewness of $\hat x$ within groups before relying on it.
+
+  As a regressor beside other covariates the prior should condition on
+  them too: the mean that belongs in such a regression is that of $e^x$
+  given $\hat x$ /and/ the other regressors.  Groups formed from those
+  covariates (the argument =groups= of =antilog=) do that for categorical
+  ones.  With the default groups, a covariate correlated with $x$ within
+  market-periods picks up part of its effect.
 - =flat= :: $e^{\hat x+v/2}$, the posterior mean under a flat prior; this
   is what =predicted_lambda= returned until December 2026.
 - =naive= :: $e^{\hat x}$, median-unbiased.
@@ -2098,6 +2118,30 @@ def antilog(x,var,estimator='unbiased',groups=None,shared=0.):
     Returns
     -------
     Series
+
+    Notes
+    -----
+    'posterior' is only as good as its normal prior.  In simulation, for
+    lambda with about five goods a household:
+
+    - prior right: the mean of the predictions is that of the truth, and
+      the slope of truth on prediction within groups is 1.00;
+    - x skewed to the left by 0.7: the largest values are shrunk too
+      little.  Predictions in the top tenth run 11% above the truth, the
+      slope is 0.88 and the mean 1.01.  The root-mean-square error is
+      still a quarter below that of 'unbiased';
+    - x skewed to the left by 1.4: 22% above, slope 0.79, mean 1.02;
+    - x skewed to the right by 1.4: slope 1.45, mean 0.97, and a
+      root-mean-square error above that of 'naive'.
+
+    So look at the skewness of x within groups before relying on it.
+
+    As a regressor beside other covariates, the prior should condition on
+    them too: the mean that belongs in such a regression is that of
+    exp(truth) given the estimate and the other regressors.  ``groups``
+    does that for categorical covariates.  With the default groups, a
+    covariate correlated with the truth within groups picks up part of
+    its effect.
     """
     if estimator=='naive':
         return np.exp(x)
@@ -3382,6 +3426,10 @@ naive ratio.
             See ``antilog``.  'unbiased' (the default) is right when
             lambda is averaged or used as a dependent variable; 'posterior'
             when it is a household-level prediction or a regressor.
+            'posterior' assumes log lambda is normal within market-periods
+            and is no better than that assumption: the notes of ``antilog``
+            say what skewness does to it, and what its use beside other
+            covariates requires.
         power : float
             Power of lambda; -1 gives its reciprocal.
         cov : {'good','hc2'}
@@ -3438,6 +3486,11 @@ naive ratio.
         has expectation equal to the true ratio for each household, so
         sample moments of it (as in an Euler equation) are unbiased for the
         moments of the truth; 'naive' overstates them by exp(variance/2).
+        'posterior' assumes the log SDF is normal within market-periods.
+        It is for predicting a household's SDF, not for an Euler equation,
+        and it is fragile: in a simulation with heavy-tailed changes in w
+        (excess kurtosis 1.5) its root-mean-square error was half again
+        that of 'unbiased'.
 
         Returns
         -------
