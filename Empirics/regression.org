@@ -1041,6 +1041,14 @@ def w_cov(e,beta,min_goods=2):
 #+name: code:pi
 #+begin_src python
 def estimate_pi(y,b,w,Ar,gamma_d,verbose=False):
+    """The (t,m) means of what y leaves after Ar, b*w and gamma_d.
+
+    Returns pi, a standard error, and the residuals.  The standard error
+    is that of a mean of residuals with w taken as known.  It is not the
+    standard error of pi, which is estimated jointly with w, and is
+    several times too small; for that see ``pi_var``, whose square root
+    is what a Regression keeps as ``pi_se``.
+    """
 
     try:
         y0 = y.stack()
@@ -1104,12 +1112,15 @@ deflates $\lambda$ differ by a contrast in those changes; see
 With \beta treated as known and homoskedastic errors, the partitioned
 inverse used for =w_cov= gives $\Var(\hat\pi_{tm})=\sigma^2V_{22,tm}$ and
 $\Cov(\hat\pi_{tm},\hat w_c)=-\sigma^2U_cV_{22,tm}$ for a cell $c$ in
-$(t,m)$.  The attribute =pi_se= is not this quantity: it is the standard
-deviation of the fitted residuals over $\sqrt{n}$, which ignores that the
-intercept is estimated jointly with every $\hat w_c$ and is nearly
-collinear with them when \beta varies little within a cell.  The ratio
-of the two variances is $n_{tm}/(n_{tm}-\sum_cs_c^2/d_c)$, or
-$1+\bar\beta^2/\Var(\beta)$ with every good observed.  Use =pi_var=.
+$(t,m)$.  The standard error =estimate_pi= returns is not this quantity:
+it is the standard deviation of the fitted residuals over $\sqrt{n}$,
+which ignores that the intercept is estimated jointly with every
+$\hat w_c$ and is nearly collinear with them when \beta varies little
+within a cell.  The ratio of the two variances is
+$n_{tm}/(n_{tm}-\sum_cs_c^2/d_c)$, or $1+\bar\beta^2/\Var(\beta)$ with
+every good observed.  The attribute =pi_se= of a =Regression= held that
+standard error until December 2026.  =get_pi= now sets it to the square
+root of =pi_var()=, and does the same for a fit saved before then.
 
 Log expenditures are measured from each good's mean over the whole
 sample before $\pi$ is estimated, so $\hat\pi$ is identified only up to a
@@ -1189,7 +1200,7 @@ m_benchmark = np.sqrt(r.goods_scatter_var(k=k,nominal=True))
 
 lam = r.predicted_lambda('unbiased')         # lambda as a dependent variable
 lam_i = r.predicted_lambda('posterior')      # lambda as a regressor or prediction
-pi_se = np.sqrt(r.pi_var())                  # not r.pi_se
+pi_se = r.pi_se                              # the square root of r.pi_var()
 #+end_src
 
 *** Antilogs
@@ -1534,9 +1545,10 @@ def pi_var(e,beta,cov='good',centered=True,persistent=True):
 
     The intercept is estimated jointly with every w_c of its market-period.
     With beta treated as known and homoskedastic errors its least-squares
-    variance is sigma2*V22, with V22 as in ``w_cov``.  (The attribute
-    ``pi_se`` is not a standard error of pi_hat: it ignores that w is
-    estimated, and is several times too small.)
+    variance is sigma2*V22, with V22 as in ``w_cov``.  (The standard error
+    ``estimate_pi`` returns is not one of pi_hat: it ignores that w is
+    estimated, and is several times too small.  The attribute ``pi_se``
+    of a Regression is the square root of this variance.)
 
     Parameters
     ----------
@@ -2980,8 +2992,18 @@ class Regression:
     def get_pi(self,verbose=None):
         """
         Estimate price index.
+
+        Also sets ``pi_se`` to the square root of ``pi_var()``, which
+        allows for pi being estimated jointly with w.  It takes beta as
+        known, and so is too small where beta is poorly determined.  It is
+        NaN where the intercept is not identified.
+
+        Until December 2026 ``pi_se`` took w as known as well, and was
+        several times too small.  A fit saved with that value keeps it
+        until this is called.
         """
         if self.pi is not None:
+            if self.attrs.get('pi_se')!='pi_var': self._set_pi_se()
             return self.pi
 
         if verbose is None:
@@ -2994,12 +3016,29 @@ class Regression:
 
         Ar = self.get_Ar(verbose=verbose)
 
-        hatpi, pi_se, e4 = estimate_pi(self.y,b,w,Ar,gamma_d,verbose=verbose)
+        # The standard error estimate_pi returns takes w as known.
+        hatpi, _, e4 = estimate_pi(self.y,b,w,Ar,gamma_d,verbose=verbose)
         self.pi = hatpi
-        self.pi_se = pi_se
+        self.pi_se = None
         self.e4 = e4
+        self._set_pi_se()
 
         return self.pi
+
+    def _set_pi_se(self):
+        """Set pi_se to the square root of pi_var(), and record in attrs that it is.
+
+        This needs the residuals of the w-stage.  Without them (a w
+        supplied from elsewhere) pi_se is left as it is.
+        """
+        if self.e3 is None: return
+
+        # An estimated variance falls below zero only through rounding
+        # (where the normalization makes pi zero), or through estimated
+        # covariances that are not positive definite.
+        v = self.pi_var().clip(lower=0)
+        self.pi_se = np.sqrt(v).reindex(self.pi.index).rename('pi_se')
+        self.attrs['pi_se'] = 'pi_var'
 
     def get_predicted_log_expenditures(self,fill_missing=True,verbose=None):
         """
@@ -3321,7 +3360,9 @@ naive ratio.
     def pi_var(self,cov='good',centered=True,persistent=True):
         """Sampling variance of the price index pi (see pi_var).
 
-        This, and not ``pi_se``, is the variance to use for inference on pi.
+        ``pi_se`` is its square root at the default arguments.  Both take
+        beta as known, and understate the error where beta is poorly
+        determined.
         """
         return pi_var(self._wstage(),None,cov=cov,centered=centered,persistent=persistent)
 
@@ -4605,8 +4646,9 @@ def test_variances_match_simulation():
     cover = (np.abs(derr) < 1.96*np.sqrt(dv)).mean()
     assert 0.94 < cover < 0.96
 
-    # The intercept: pi_var is right; ignoring persistence, or using pi_se,
-    # is not.  (A hundred draws of three intercepts fix their standard
+    # The intercept: pi_var is right; ignoring persistence, or taking w as
+    # known (the standard error estimate_pi returns, here pi_se2), is
+    # not.  (A hundred draws of three intercepts fix their standard
     # deviation only to about 4%; test_variances_exact is the sharp check.)
     sd2 = S['pi'].var(axis=0, ddof=1).mean()
     assert abs(np.sqrt(sd2/S['pv'].mean()) - 1) < 0.12
@@ -4910,6 +4952,42 @@ def test_shortcuts_are_what_they_abbreviate():
         assert np.allclose(pi_var(W, None, centered=centered, persistent=persistent), W.v22**2*loop, rtol=1e-10)
 
 
+def test_pi_se_of_a_saved_fit(tmp_path):
+    """pi_se survives saving; a fit saved with the old one gets the new from get_pi."""
+    D = _design(N=150)
+    y, d, truth = dgp.frisch_panel(**D, sd_e=0.5, rng=9)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        r = rgsn.Regression(y=y, d=d, w_solver='closed_form')
+        r.get_pi()
+    se = r.pi_se.copy()
+    assert r.attrs['pi_se'] == 'pi_var' and se.name == 'pi_se'
+
+    r.to_pickle(tmp_path/'new.rgsn')
+    new = rgsn.read_pickle(tmp_path/'new.rgsn')
+    assert new.pi_se.equals(se) and new.attrs['pi_se'] == 'pi_var'
+    new.pi_se = 0*se                                 # it is not computed again
+    new.get_pi()
+    assert (new.pi_se == 0).all()
+
+    # As saved before: the standard error estimate_pi returns, and no record.
+    naive = estimate_pi(r.y, r.beta, r.w, r.Ar, r.gamma_d)[1]
+    r.pi_se = naive
+    del r.attrs['pi_se']
+    r.to_pickle(tmp_path/'old.rgsn')
+    old = rgsn.read_pickle(tmp_path/'old.rgsn')
+    assert np.allclose(old.pi_se, naive)             # as it was saved, until get_pi is called
+    pi = old.pi.copy()
+    assert old.get_pi().equals(pi)
+    assert np.allclose(old.pi_se, se) and old.attrs['pi_se'] == 'pi_var'
+
+    # Without the residuals of the w-stage there is nothing to compute it from.
+    old = rgsn.read_pickle(tmp_path/'old.rgsn')
+    old.e3 = None
+    old.get_pi()
+    assert np.allclose(old.pi_se, naive) and 'pi_se' not in old.attrs
+
+
 def test_edge_cases():
     """Unidentified intercepts, labels reused across markets, goods without a beta."""
     D = _design(N=60, J=6)
@@ -4999,8 +5077,12 @@ def test_regression_methods():
     assert np.allclose(r.predicted_lambda('posterior').dropna(), (antilog(-r.w, lo, 'posterior')*np.exp(-(lv - lo)/2)).dropna())
     assert r.sdf(k=k, nominal=True).notna().sum() == v.notna().sum()
 
+    # pi_se is the square root of pi_var, and not the standard error
+    # estimate_pi returns, which takes w as known.
     assert r.pi_var().index.equals(r.pi.index)
-    assert (r.pi_var() > r.pi_se**2).all()
+    assert r.pi_se.index.equals(r.pi.index) and np.allclose(r.pi_se, np.sqrt(r.pi_var()))
+    naive = estimate_pi(r.y, r.beta, r.w, r.Ar, r.gamma_d)[1]
+    assert (r.pi_se > 2*naive).all()
     assert r.sdf_mean_var(k=k, nominal=True).index.equals(r.pi.index)
     gs = r.goods_scatter_var(k=k)
     assert gs.notna().sum() == 2 and (gs.dropna() >= 0).all()
