@@ -27,7 +27,7 @@ solver are as they were. The charter, the
 Monte Carlo record and the reviews are in the agent project
 (`CFEDemands_agent`: `charters/2026-12-08-sdf-and-lambda-from-w.org`,
 `scratch/2026-12-08-sdf/`, `handoffs/2026-12-09-status.org`). 93 tests pass at
-`c5700c0` (70 at `master` `b482b85`); line numbers in the rows added to §2 are
+`889b57b` (70 at `master` `b482b85`); line numbers in the rows added to §2 are
 as of `0862bc4`. Checked on Python 3.12 / pandas 3.0.0 /
 NumPy 2.4.1; pandas 3 differences are listed in issue #14.
 
@@ -102,6 +102,7 @@ Do **not** hand-roll R_λ / CV² / share-weighted curvature from primitives.
 - Decomposition `y = pi_tm + A(r)_tmj + beta_j w_itm + gamma d + e`, with **A(r) ⊥ beta by construction** (welfare already orthogonal to relative prices).
 - **`w` is real; `pi` carries the price level.** With known prices the wave mean of `k*w` moves one for one with real welfare and minus one for one with the price level, and `pi` moves with the price level. Real log SDF `-k*dw`; nominal `-k*dw - dpi`. An SDF is dated at the later period. `k` is the user's: curvature times whatever scale `beta` carries.
 - **Which antilog.** `'unbiased'` when the result is averaged or is a dependent variable (Euler-equation moments); `'posterior'` when it is a household-level prediction or a regressor. Never `exp(-w)`: it overstates `lambda` by `exp(v/2)` on average (5 to 6% on designs with five goods a cell; 14 to 18% for the SDF at `k=1.2`).
+- **`estimator='posterior'` is no better than its normal prior** (kept by Ethan's decision of 2026-12-09, with the limits documented in `889b57b`). With log `lambda` skewed to the left by 0.7 within market-periods, about what the Taimaka fit shows, predictions in the top tenth run 11% above the truth and the slope of truth on prediction is 0.88; skewed to the right by 1.4 it is worse than the naive antilog. As a regressor beside other covariates its prior should condition on them (`antilog(..., groups=)`). A prior that follows the shape (a normal mixture) was considered and not built (agent project, `scratch/2026-12-09-interface/`).
 - **New variance functions default to `cov='good'`** (per-good covariances pooled over households, with their own persistence). `'hc2'` remains available and undercovers there (0.84 to 0.89 for nominal 0.95). Since `c5700c0` it is the default of `Regression.w_se()` too (Ethan, 2026-12-09); the function `w_var` still defaults to HC0 with a warning. Inverse-variance weights from `'hc0'` or `'hc2'` standard errors are dominated by cells whose residuals happen to be small (an effective 70 to 80 of 5,856 cells on the Taimaka fit, against 5,154 with `'good'`).
 - Households are the labels `i`; where a label appears in two markets in one period, a household is the pair `(i,m)`.
 - Default branch **`master`**; `gh` Projects-classic GraphQL is broken → use `gh api` REST.
