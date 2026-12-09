@@ -14,15 +14,17 @@ Current task (2026-12-09, branch `feature/sdf-and-lambda-from-w`): from the
 estimated `w` and `pi`, deliver each household's real SDF `exp(-k*dw)`, its
 nominal SDF `exp(-k*dw - dpi)` and `lambda` in levels, each with the antilog
 that suits its use and a sampling variance that is exact for the pipeline given
-`beta`. Of what existed, one thing changes value: `Regression.pi_se`, which
-since `13a2aca` is the square root of `pi_var()` (Ethan, 2026-12-09; see §4).
-`Regression.w`, `pi`, the
-default solver and `w_se`'s default are as they were; `predicted_lambda()` with
-no estimator returns its old value with a DeprecationWarning. The charter, the
+`beta`. Of what existed, two things change value, both by Ethan's decision of
+2026-12-09: `Regression.pi_se`, which since `13a2aca` is the square root of
+`pi_var()` (see §4), and `predicted_lambda()` called with no estimator, which
+since `e70f0ef` is the unbiased estimate and no longer `exp(-w + v/2)` with the
+HC0 variance (that number is `np.exp(-r.w + r.w_se(cov='hc0')**2/2)`).
+`Regression.w`, `pi`, the default solver and `w_se`'s default are as they
+were. The charter, the
 Monte Carlo record and the reviews are in the agent project
 (`CFEDemands_agent`: `charters/2026-12-08-sdf-and-lambda-from-w.org`,
 `scratch/2026-12-08-sdf/`, `handoffs/2026-12-09-status.org`). 93 tests pass at
-`13a2aca` (70 at `master` `b482b85`); line numbers in the rows added to §2 are
+`e70f0ef` (70 at `master` `b482b85`); line numbers in the rows added to §2 are
 as of `0862bc4`. Checked on Python 3.12 / pandas 3.0.0 /
 NumPy 2.4.1; pandas 3 differences are listed in issue #14.
 
@@ -80,7 +82,7 @@ E.org = `Empirics/cfe_estimation.org`); the tangled `cfe/*.py` mirror them.
 | `_WStage`, `w_acov`, `level_var` | R.org:1277,1489,1580 | the w-stage as a linear map of the errors: variance of `w` and of its change over `lag` periods, with the intercept's (shared) error, its covariance with the household's own, and the centering by good | `test_sdf.py::test_variances_exact` (equal to `L Sigma L'` to 1e-8), `::test_variances_match_simulation` |
 | `pi_var`, `Regression.pi_var` | R.org:1526,3220 | sampling variance of `pi`; `Regression.pi_se` is its square root at the defaults (see §4) | `test_sdf.py` (exact, simulation, least-squares special case) |
 | `log_sdf`, `sdf_var`, `sdf_mean_var`, `Regression.sdf` | R.org:1616,1655,1754,3297 | log SDF (real or nominal) between `lag` periods earlier and now, its variance by part (`own`, `common`, `cross`, `centering`), the variance of its market-period mean, and the antilog | `test_sdf.py` |
-| `antilog`, `Regression.predicted_lambda(estimator=)` | R.org:2009,3227 | `exp` of an estimated log: `'unbiased'` `exp(x - v/2)`, `'posterior'` (normal prior within market-period, leave-one-out, shared error corrected), `'naive'`, `'flat'` | `test_sdf.py::test_antilog`, `::test_regression_methods` |
+| `antilog`, `Regression.predicted_lambda(estimator=)` | R.org:2009,3227 | `exp` of an estimated log: `'unbiased'` `exp(x - v/2)` (the default, of `sdf` too), `'posterior'` (normal prior within market-period, leave-one-out, shared error corrected), `'naive'`, `'flat'` | `test_sdf.py::test_antilog`, `::test_regression_methods` |
 | `split_goods_check`, `cross_good_autocov`, `goods_scatter_var` | R.org:1797,2125,1937 | diagnostics from the data alone: a placebo for the variance and the antilog from random halves of each household's goods; autocovariances of `w` free of sampling error; a goods-scatter benchmark for market-period means | `test_sdf.py` |
 | `validate`, `Regression.validate` | R.org:2369,2993 | per-good regression of `y` on the four fitted components; a diagnostic of orthogonality, all ones when every good is observed, the only characteristic is a constant and there are three market-periods or more; NaN (with a warning) for a coefficient it does not identify | `cfe/test/test_validate.py` |
 
