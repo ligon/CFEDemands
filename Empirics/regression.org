@@ -3878,6 +3878,14 @@ Draws: 20 draws, seed 0, resampler panel; 0 samples drawn again; estimates beta 
 [0.068, 0.07, 0.067]
 [0.065, 0.082, 0.085]
 #+end_example
+What comes back, =b= above, holds the estimates in named blocks: =beta=,
+=pi=, and whatever a =statistic= returned.  For a block, =b.get('beta')=
+is its draws (a row for each), =b.point('beta')= the estimate from the
+data themselves, =b.se('beta')= the standard deviations over the draws
+and =b.cov('beta')= their covariance.  =b.draws= is the whole table,
+=b.counts= the number of times each unit is in each draw, and =b.recipe=
+the seed, the resampler and the number of samples drawn again.  Until
+=attach= is called the =Regression= is as it was.
 
 - How to resample :: depends on how the sample was drawn, so it has to
   be said.  ='panel'= draws households with all their periods;
