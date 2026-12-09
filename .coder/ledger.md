@@ -10,7 +10,21 @@
 **Search tier used:** ripgrep over the Org source of truth (`Empirics/*.org`) + the tangled `cfe/*.py`.
 
 ## §1 Repo, restated
-Current task (2026-09-16, branch `feature/prepare-data-scoring`): repair
+Current task (2026-12-09, branch `feature/sdf-and-lambda-from-w`): from the
+estimated `w` and `pi`, deliver each household's real SDF `exp(-k*dw)`, its
+nominal SDF `exp(-k*dw - dpi)` and `lambda` in levels, each with the antilog
+that suits its use and a sampling variance that is exact for the pipeline given
+`beta`. Nothing that existed changes value: `Regression.w`, `pi`, `pi_se`, the
+default solver and `w_se`'s default are as they were; `predicted_lambda()` with
+no estimator returns its old value with a DeprecationWarning. The charter, the
+Monte Carlo record and the reviews are in the agent project
+(`CFEDemands_agent`: `charters/2026-12-08-sdf-and-lambda-from-w.org`,
+`scratch/2026-12-08-sdf/`, `handoffs/2026-12-09-status.org`). 89 tests pass at
+`0862bc4` (70 at `master` `b482b85`); line numbers in the rows added to §2 are
+as of that commit. Checked on Python 3.12 / pandas 3.0.0 /
+NumPy 2.4.1; pandas 3 differences are listed in issue #14.
+
+Earlier task (2026-09-16, branch `feature/prepare-data-scoring`): repair
 `prepare_data`'s ineffective early support filter and irreversible household
 deletion, expose preparation exclusions, and score additional households using
 the fitted CFE parameters without refitting. Preserve the existing `get_w`
@@ -59,6 +73,14 @@ E.org = `Empirics/cfe_estimation.org`); the tangled `cfe/*.py` mirror them.
 | `Mpi`, `estimate_w`, `Regression.get_w` | R.org:152,575,1538 | market centering then joint market intercept and household-score fit | `test_regression`, `test_w_var`, known-score and rescoring tests in `test_preparation_scoring.py` |
 | `Regression.score_w` | R.org:1563 | scores additional households with fitted loadings, demographic transformation, and market intercept; defaults `min_goods` to the fit's own item-count cutoff; returns support diagnostics on request | `test_preparation_scoring.py` |
 | `predict_y`, `Regression.get_predicted_log_expenditures` | R.org:999,1695 | predicts expenditures for fitted welfare; does not infer welfare for additional households | `test_regression` |
+| `dgp.welfare_panel`, `price_panel`, `implied_indices`, `frisch_panel` | E.org:2592–2640 | panels of log expenditures with known `beta`, `w`, `pi`, `A` and prices; errors normal, persistent, heavy-tailed, contaminated, or supplied (`e=`) | `cfe/test/test_dgp.py` |
+| `estimate_w(..., solver='closed_form')`, `Regression(w_solver=)` | R.org:575,661 | the same least-squares `w`, `Ar`, residuals as the default LSQR path, by eliminating `w` cell by cell; much faster; **opt-in, default `'lsqr'`** | `test_sdf.py::test_closed_form_matches_lsqr` |
+| `_WStage`, `w_acov`, `level_var` | R.org:1277,1489,1580 | the w-stage as a linear map of the errors: variance of `w` and of its change over `lag` periods, with the intercept's (shared) error, its covariance with the household's own, and the centering by good | `test_sdf.py::test_variances_exact` (equal to `L Sigma L'` to 1e-8), `::test_variances_match_simulation` |
+| `pi_var`, `Regression.pi_var` | R.org:1526,3220 | sampling variance of `pi`; **`pi_se` is not this** (see §4) | `test_sdf.py` (exact, simulation, least-squares special case) |
+| `log_sdf`, `sdf_var`, `sdf_mean_var`, `Regression.sdf` | R.org:1616,1655,1754,3297 | log SDF (real or nominal) between `lag` periods earlier and now, its variance by part (`own`, `common`, `cross`, `centering`), the variance of its market-period mean, and the antilog | `test_sdf.py` |
+| `antilog`, `Regression.predicted_lambda(estimator=)` | R.org:2009,3227 | `exp` of an estimated log: `'unbiased'` `exp(x - v/2)`, `'posterior'` (normal prior within market-period, leave-one-out, shared error corrected), `'naive'`, `'flat'` | `test_sdf.py::test_antilog`, `::test_regression_methods` |
+| `split_goods_check`, `cross_good_autocov`, `goods_scatter_var` | R.org:1797,2125,1937 | diagnostics from the data alone: a placebo for the variance and the antilog from random halves of each household's goods; autocovariances of `w` free of sampling error; a goods-scatter benchmark for market-period means | `test_sdf.py` |
+| `validate`, `Regression.validate` | R.org:2369,2993 | per-good regression of `y` on the four fitted components; a diagnostic of orthogonality, all ones when every good is observed | `cfe/test/test_validate.py` |
 
 Curvature / prudence / RRA and all demand evaluation **live in `consumerdemands`**
 (`../Demands/consumerdemands/{_core,frischian,marshallian}.py`); `cfe` wraps them.
@@ -71,12 +93,21 @@ Do **not** hand-roll R_λ / CV² / share-weighted curvature from primitives.
 - **Results are `.rgsn` files, read with `cfe.read_pickle`, never raw `pickle.load`.** Don't give a results file a `.pickle` extension.
 - **Literate:** edit the `.org`, then `make tangle`; `cfe/*.py` and `cfe/test/*.py` are gitignored build artifacts — editing them directly is wrong (`make clean` deletes them).
 - Decomposition `y = pi_tm + A(r)_tmj + beta_j w_itm + gamma d + e`, with **A(r) ⊥ beta by construction** (welfare already orthogonal to relative prices).
+- **`w` is real; `pi` carries the price level.** With known prices the wave mean of `k*w` moves one for one with real welfare and minus one for one with the price level, and `pi` moves with the price level. Real log SDF `-k*dw`; nominal `-k*dw - dpi`. An SDF is dated at the later period. `k` is the user's: curvature times whatever scale `beta` carries.
+- **Which antilog.** `'unbiased'` when the result is averaged or is a dependent variable (Euler-equation moments); `'posterior'` when it is a household-level prediction or a regressor. Never `exp(-w)`: it overstates `lambda` by `exp(v/2)` on average (5 to 6% on designs with five goods a cell; 14 to 18% for the SDF at `k=1.2`).
+- **New variance functions default to `cov='good'`** (per-good covariances pooled over households, with their own persistence). `'hc2'` remains available and undercovers there (0.84 to 0.89 for nominal 0.95). `w_se`'s default is unchanged.
+- Households are the labels `i`; where a label appears in two markets in one period, a household is the pair `(i,m)`.
 - Default branch **`master`**; `gh` Projects-classic GraphQL is broken → use `gh api` REST.
 
 ## §4 Invariants & assumptions — the landmines
 - **Estimate λ from FOOD ITEMS ONLY** (non-food has different recall/error variance — matters for the factor-analytic inference). Estimate **one** demand system across panels so λ's are commensurable.
 - **`prepare_data` inclusion:** the early marginal filter and covariance helper both admit `count() >= min_obs` (30). Keep households with items `> min_prop_items * n_goods` (0.1), reconsidering the original matched rows whenever retained goods change. `alltm` defaults `True` in `__init__`, `False` in bare `prepare_data`. Entirely unavailable rows remain in diagnostics but cannot introduce a required market. Group categorical indices with `observed=True`; unused categories must not expand the sample. A finite zero log remains observed; non-finite logs are unavailable.
-- **`estimate_w` coefficient extraction:** its joint design concatenates `(t,m)` and `(i,t,m)` columns. Pandas can truncate the mixed labels, so extract household coefficients from the solver array by position and attach `B.columns`. The solver and estimator are unchanged; a multiple-market test recovers known scores directly.
+- **`estimate_w` coefficient extraction:** its joint design concatenates `(t,m)` and `(i,t,m)` columns. Pandas can truncate the mixed labels, so extract household coefficients from the solver array by position and attach `B.columns`. The estimator is unchanged and LSQR is still the default; `solver='closed_form'` (2026-12) computes the same estimates and is kept as an option by Ethan's decision. A multiple-market test recovers known scores directly, and a test holds the two solvers equal.
+- **`pi_se` is not the standard error of `pi`.** It is the standard error of a mean of residuals and ignores that `w` was estimated from the same data: the Monte Carlo sd of `pi` is 3.2 to 4.5 times `pi_se`, and its 95% interval covers 0.33 to 0.47 (issue #13). Use `pi_var`. `pi_se` itself is left as it was.
+- **The variance of a change in `w` is not the sum of two level variances** when a household-good's errors persist: at an autocorrelation of 0.5 the sum overstates it by 22%. Use `w_acov(lag=)` / `sdf_var`.
+- **The new variances are conditional on `beta`.** For a household they survive `beta` being re-estimated (coverage 0.94). For market-period quantities (`pi`, wave means of the log SDF) they do not where `beta` is noisy: on the Taimaka-calibrated design coverage falls to 0.62–0.70, from a bias (noise in `beta` attenuates the wave mean of `w` and moves `pi` the other way), not from the spread. Also assumed: errors independent across goods (with the estimated cross-good correlation, wave-mean coverage 0.92–0.94) and, for the antilog corrections, normal errors (with resampled residuals 0.14% of bias remains in `lambda` and 0.7% in the SDF at `k=1.2`; outliers dominate SDF moments at that `k`, which `split_goods_check` shows from the data).
+- **`validate` reports; do not rescale estimates by its coefficients without reading the review.** Rescaling `beta` by the coefficient on `beta*w` lowers the residual sum of squares and, where error variances differ across goods, moves `beta` away from the truth (10.4 to 13.5 degrees in one step on the review's designs); repeated, the scale of `beta` does not converge. Review: agent project, `scratch/2026-12-09-rectify-review/review.org`. At `0862bc4` the `rectify=True` branch is as it was in 2022 (it leaves `w` and the residuals stale); what becomes of it is Ethan's pending decision.
+- **pandas 3:** `DataFrame.stack()` keeps NaN. Fits through `Regression` from long `y` are unaffected, but `estimate_w` with wide `y` on the LSQR path returns NaN and `get_MpMdy` is NaN-padded (issue #14).
 - **Scoring is conditional on a fitted model.** Preserve beta scale/sign, demographic coefficients and their training centering, and the fitted market intercept. The `Ar` returned by `estimate_w` is a *post-fit* mean of residuals by `(t,m,j)`, not the joint `(t,m)` intercept. For the existing estimator, the latter plus the `Mpi` centering is recovered from the training mean of `y - gamma_d - beta*w` by `(t,m)`. Subtracting `Ar` again can change training scores under missing goods.
 - **Scoring inherits the fitting cutoff.** `prepare_data` keeps households with `count > min_prop_items*len(goods)`, so the equivalent count is `floor(min_prop_items*J)+1`; `score_w` defaults `min_goods` to exactly that, computed from the same floating-point product, and raises if the fit does not record `min_prop_items`. Scores below that cutoff are conditional point estimates with no precision attached: on Uganda, sd(w) is 0.70 in the fitting sample against 1.11/1.44/2.15 at three/two/one good. Do not restore `min_goods=1` as the default (issue #11); a per-cell scoring variance is the outstanding piece.
 - **Initial scoring scope:** linear numeric demographic controls, existing fitted goods and market-periods. Unsupported control methods must fail explicitly, and unsupported observations must have reported reasons. The scoring data must not estimate or recenter any common parameter. Conditional support diagnostics do not claim to include parameter-estimation or partition-selection uncertainty.
@@ -92,6 +123,8 @@ Do **not** hand-roll R_λ / CV² / share-weighted curvature from primitives.
 - Read/write fitted results → `cfe.read_pickle` · `to_pickle` (`.rgsn`).
 - Demand evaluation → `consumerdemands` via `cfe.demands`.
 - Welfare-uncertainty / generated-regressor SEs → `w_var(cov='hc2')` · `w_cov`.
+- SDFs and `lambda` → `Regression.sdf` / `log_sdf` / `sdf_var` / `sdf_mean_var` and `predicted_lambda(estimator=)`; the standard error of `pi` → `pi_var`. These **reuse** the w-stage as it is (`estimate_w`, `estimate_pi`, `get_gamma_d`) and add the algebra of its errors in `_WStage`; they do not re-estimate anything. `w_cov`'s homoskedastic `V22` is the special case `test_pi_var_homoskedastic_is_least_squares` checks.
+- Before trusting a variance or an antilog correction on new data, run `split_goods_check` on the fit.
 
 Verification: **OK (anchored on §2, §4, §5)**. Preparation reuses the greedy
 covariance helper; scoring uses the existing fitted normalization and control
@@ -109,5 +142,10 @@ or coverage claim is introduced.
   Selecting a statistically optimal fitting subset, generalized weighting,
   scoring unseen markets, and transferring categorical/K-means controls remain
   separate work; none are silently approximated by this scoring interface.
+- **Uncertainty in `beta` for market-period quantities** (see §4): the largest open item for Euler-type tests, where the wave component of the SDF matters. Not yet attempted: propagating `beta`'s sampling error into `pi_var` and `sdf_mean_var`, or correcting the attenuation.
+- **The w-stage does not allow for `A(r)` when it projects.** With goods missing, each household's `w` picks up `sum_j a_cj A_tmj` over its observed goods. Small on the Taimaka fit (net variance 0.0006 against a sampling variance of 0.093); the rectification review found it is the one part of the fit whose recovery can improve `w` (root-mean-square error 4% lower with period-good effects and equal error variances, slightly higher without them). A change to `estimate_w`, with every variance formula to follow; a separate proposal.
+- `validate(GramSchmidt=True)` raises `TypeError` (`Md_generator` has no argument `Mp`), under pandas 2 as well.
+- `goods_scatter_var` understates the sd of a wave mean by about a sixth when period-good effects are redrawn (ratio 1.20 to 1.25 in the diagnostics Monte Carlo); it is a benchmark, not a standard error.
+- `_WStage` is rebuilt on every call of a `Regression` variance method; its `gamma()` is quadratic in the number of goods.
 - Two `FIXME`s in `cfe_estimation.org` (dividing by a random variable; precision-weighted cross-market mean) — long-standing, not urgent.
 - CI still on bitbucket-pipelines (rest of the ecosystem is on GitHub Actions).
