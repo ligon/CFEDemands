@@ -36,11 +36,21 @@
   construction `A(r) ⊥ beta` — the welfare term is already orthogonal to
   relative prices. Period welfare `w_bar_t` is recoverable from the (t,m,j)
   fixed effects (the `beta`-loading); it needs `beta` to vary across goods.
-- `w`-uncertainty inference: `w_var(e, beta, cov=...)` — HC0 default is biased
-  low (projection leverage); `cov='hc2'` is the leverage-corrected one — and the
-  factored `w_cov(e, beta) -> WCov` (`.var/.matvec/.todense`) for propagating
+- `w`-uncertainty inference: `w_var(e, beta, cov=...)` — the default `'good'`
+  pools each good's error variance over households; `'hc2'` is leverage-corrected
+  from a cell's own residuals; `'hc0'` is biased low (projection leverage) — and
+  the factored `w_cov(e, beta) -> WCov` (`.var/.matvec/.todense`) for propagating
   `w`-uncertainty into downstream generated-regressor problems. `min_goods=1`
   opts single-good cells into the homoskedastic forms.
+- All of those, and `pi_var` / `sdf_mean_var`, take `beta` as known. For standard
+  errors that include its estimation (`pi`, `beta`, anything averaged over
+  households) use `cfe.bootstrap.bootstrap(r, resampler, statistic=...)`: it
+  resamples the data and refits the whole estimator. The resampler (`'panel'`,
+  `'repeated_cross_sections'` or a `Resampler`) must be named, since it depends
+  on how the sample was drawn. It gives the spread, not the centre. Do not write
+  another loop around `Regression`; pass a `statistic` or a `Resampler`.
+- `.coder/ledger.md` lists the machinery, definitions and invariants in force;
+  read it before adding an estimator or a variance.
 - **Do not re-add global-scale "rectification" (freeing `delta != 1`).** It was
   investigated and rejected: `estimate_pi` correctly imposes `delta=1`; the
   welfare/price orthogonality is already built in; freeing `delta` is a

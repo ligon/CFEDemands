@@ -2600,6 +2600,8 @@ arrs = {'y':('itmj',),      # Log expenditures, (itm,j)
         'Ar_se':('j','tm'),
         'B':('j','l'),
         'X':('itmj','l'),
+        'draws':('b','l'),         # Bootstrap draws of the estimates (cfe.bootstrap)
+        'draw_counts':('b','u'),   # Times each resampled unit is in each draw
          }
 
 class Regression:
@@ -3043,9 +3045,13 @@ class Regression:
         Until December 2026 ``pi_se`` took w as known as well, and was
         several times too small.  A fit saved with that value keeps it
         until this is called.
+
+        A ``pi_se`` from a bootstrap of the whole estimator, which allows
+        for beta being estimated too, is left alone: ``attrs['pi_se']``
+        is then ``'bootstrap'`` (see ``cfe.bootstrap``).
         """
         if self.pi is not None:
-            if self.attrs.get('pi_se')!='pi_var': self._set_pi_se()
+            if self.attrs.get('pi_se') not in ('pi_var','bootstrap'): self._set_pi_se()
             return self.pi
 
         if verbose is None:
@@ -3818,6 +3824,794 @@ def read_pickle(fn,cache_dir=None):
 
     return Regression(**R)
 
+#+end_src
+* Bootstrap of the whole estimator
+The variances of the section on what $\pi$ and $w$ identify take $\beta$
+as known.  For a household's own $\hat w$ that costs little.  For what
+the households of a market-period share it costs more: in simulations
+calibrated to a panel of 921 households, eight periods and nine goods,
+the standard error of $\hat\pi$ from =pi_var= was 4% short of the spread
+of $\hat\pi$ across samples when goods went unreported at random, and
+11% short when each household kept the pattern of goods it reported in
+that panel.
+
+The module =cfe.bootstrap= measures the spread by doing everything again.
+Each draw resamples =y= and =d=, constructs a new =Regression= from the
+sample with the settings of the fit, and estimates $\beta$, $w$ and
+$\pi$.  It stands outside the =Regression= class and uses it as it finds
+it.
+
+An example on a small simulated panel.  Saved as =example.py= at the top
+of the repository and run there, after =make tangle=, with
+=poetry run python example.py= (or with any Python that can import
+=cfe=), it takes a few seconds and writes =fit.rgsn=.
+#+begin_src python :tangle no
+import numpy as np
+import cfe
+from cfe import dgp, bootstrap
+
+# A panel of 80 households, 3 periods and 6 goods, with three goods in ten unreported.
+rng = np.random.default_rng(7)
+w = dgp.welfare_panel(80,3,rng=rng)
+y,d,truth = dgp.frisch_panel(np.linspace(0.4,1.3,6),w,pi=rng.normal(0,0.2,3),
+                             obs=rng.random((80,3,6))<0.7,rng=1)
+
+r = cfe.Regression(y=y,d=d,w_solver='closed_form')
+r.get_pi()
+
+if __name__=='__main__':                         # Needed only with workers>1
+    b = bootstrap.bootstrap(r,'panel',draws=20,seed=0)
+    print(b)
+    print(b.se('pi').round(3).tolist())          # Standard errors of pi, beta estimated
+    print(r.pi_se.round(3).tolist())             # The same with beta known
+
+    b.attach(r)                                  # r.beta_se, r.beta_V, r.pi_se, r.draws, r.draw_counts
+    r.to_pickle('fit.rgsn')
+    print(cfe.read_pickle('fit.rgsn').pi_se.round(3).tolist())
+#+end_src
+It prints the following, the same under pandas 2.3 with NumPy 1.26 and
+pandas 3.0 with NumPy 2.4.  Twenty draws are too few for use (the
+standard deviations are good to about 16%); they keep the example quick.
+#+begin_example
+Draws: 20 draws, seed 0, resampler panel; 0 samples drawn again; estimates beta (6), pi (3)
+[0.065, 0.082, 0.085]
+[0.068, 0.07, 0.067]
+[0.065, 0.082, 0.085]
+#+end_example
+
+- How to resample :: depends on how the sample was drawn, so it has to
+  be said.  ='panel'= draws households with all their periods;
+  ='repeated_cross_sections'= draws household-periods within each $(t,m)$,
+  as the bootstrap behind =get_beta(compute_se=True)= does; a
+  =Resampler= with a =unit= and =strata= describes any design that draws
+  whole units within strata (villages, say).  Drawing within $(t,m)$
+  leaves no household with more than one period, so nothing that follows
+  a household (a change in $w$, a stochastic discount factor) can be
+  computed from such a sample.
+- Goods are held fixed :: A sample in which a thinly reported good falls
+  to =min_obs= or =alltm= would fit other goods than the fit.  It is
+  drawn again.  How many were, and what they lacked, is recorded; past
+  one sample in ten there is a warning, since the draws are then of
+  samples in which those goods survive.
+- A draw is a function of the data, the seed and its number :: so the
+  draws can be made in any order, in several processes (=workers=) or on
+  several machines (=draws=range(200,400)=, then =combine=) and are the
+  same draws.  Their number is fixed in advance.  A rule that stops when
+  the standard deviations change little from one draw to the next, as
+  =estimate_beta= has, stops too soon: on the calibrated panel at draw
+  31, with standard deviations off by up to 23%.  The standard deviation
+  over $n$ draws has a relative standard error of about $1/\sqrt{2n}$.
+- What is kept :: The draws of the estimates, and the number of times
+  each unit is in each draw.  A sample is the data with each unit
+  repeated that many times, so the counts are a complete record of it at
+  a few hundredths of its size, and unlike a seed do not depend on the
+  version of NumPy; =resample= rebuilds a draw's sample from them.
+  =attach= puts the standard errors, the draws and the counts into the
+  =Regression=, and records in =attrs= that =pi_se= is a bootstrap's, so
+  that =get_pi= leaves it alone.
+
+What the bootstrap does not do.  It measures spread, not centre: where
+the goods a household reports are related to its $w$, $\hat\beta$ is off
+in the same direction in every sample, and so in every draw.  It is not
+a standard error for one household's $\hat w$, whose own error is the
+same in every draw the household is in (=w_se= and =level_var= are for
+that).  It refuses a fit it cannot reproduce from the object's own =y=,
+=d= and =attrs=, which rules out K-means controls and a $\beta$ estimated
+with =heteroskedastic=True=.
+
+In the simulations above, with 100 samples each bootstrapped 40 times
+by this module, intervals of $\pm 1.96$ bootstrap standard errors about
+the mean of $\hat\pi$ covered it 0.943 and 0.934 of the time (0.943 is
+the most that 40 draws allow), and the spread of $\hat\pi$ was 0.98 and
+1.03 times the bootstrap standard error.  The coverages are good to
+about 0.01 and the ratios to about 0.03.
+#+begin_src python :tangle ../cfe/bootstrap.py
+"""A bootstrap of the whole estimator.
+
+The standard errors a ``Regression`` computes for itself (``pi_var``,
+``sdf_mean_var`` and the rest) take beta as known.  Here the data are
+resampled, the whole estimator is run again on each sample -- filters,
+beta, w, pi -- and the spread of what comes out is the standard error.
+
+    import cfe
+    from cfe import bootstrap
+
+    r = cfe.Regression(y=y, d=d)
+    r.get_pi()
+    b = bootstrap.bootstrap(r, 'panel', draws=200, seed=0)
+    b.se('pi')        # standard errors of pi that allow for beta being estimated
+    b.attach(r)       # r.beta_se, r.beta_V, r.pi_se and the draws themselves
+
+How to resample depends on how the sample was drawn, and has to be said:
+``'panel'`` draws households with all their periods, ``'repeated_cross_sections'``
+draws household-periods within each market-period, and a ``Resampler`` describes
+anything else that draws whole units within strata.
+
+What this does and does not give:
+
+- The spread of beta, pi and of anything that averages over households,
+  including what the estimation of beta adds to it.  In simulations
+  calibrated to a panel of 921 households, eight periods and nine goods,
+  intervals for pi from 40 draws covered 0.93 to 0.94 about the mean of the
+  estimator, where 0.943 is the most 40 draws allow; ``pi_var`` was short
+  of the spread by 4 to 11%.
+- Not the centre.  Where the goods a household reports are related to its
+  w, beta is off in the same direction in every sample, and so in every draw.
+- Not the standard error of one household's w.  A household's own error is
+  the same in every draw it is in; use ``Regression.w_se`` and ``level_var``.
+
+A sample that would fit other goods than the fit (a thinly reported good
+falls to ``min_obs`` or ``alltm``) is drawn again, so the goods are the same
+in every draw.  The number of such samples is recorded and, when it passes
+one in ten, warned about: the draws are then of samples in which those goods
+survive.
+"""
+import hashlib
+import multiprocessing
+import pickle
+import warnings
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+
+import numpy as np
+import pandas as pd
+
+from .regression import Regression
+
+__all__ = ['Resampler','panel','repeated_cross_sections','bootstrap','combine',
+           'resample','from_regression','Draws']
+
+# Settings of a fit that the draws are fitted with, as its attrs record them.
+_SETTINGS = ('correct_miss','method','min_obs','min_prop_items','alltm','Mpd')
+
+# What the estimator raises on a sample it cannot fit: too few observations of
+# a good, or a market-period that is copies of one household.
+_UNFIT = (ValueError,AssertionError,KeyError,IndexError,ZeroDivisionError)
+
+
+class Resampler:
+    """How to resample: the units drawn as wholes, and the strata they are drawn within.
+
+    ``unit`` and ``strata`` each label the household-periods, the cells
+    (i,t,m), in one of three ways:
+
+    - the name of a level, or several: ``'i'`` or ``('t','m')``;
+    - a Series indexed by some of i, t and m, say the cluster of each
+      household i;
+    - a function of the cells' MultiIndex that returns a label for each.
+
+    The cells with one label of ``unit`` are drawn or left out together.
+    Every unit must lie in one stratum; with ``strata=None`` there is one.
+
+    A sample is as many units from each stratum as it has, drawn with
+    replacement.  For another rule, override ``draw``.  Whatever the rule, a
+    sample is the data with each unit repeated as many times as it was drawn,
+    so the counts are a complete record of it.  Each copy of a household gets
+    a label i of its own.
+    """
+
+    def __init__(self,unit='i',strata=None,name=None):
+        self.unit = unit
+        self.strata = strata
+        self.name = name
+
+    def __repr__(self):
+        if self.name is not None: return self.name
+        return 'Resampler(unit=%s, strata=%s)' % (_describe(self.unit),_describe(self.strata))
+
+    def draw(self,rng,strata):
+        """How many times each unit is in one sample.
+
+        ``strata`` holds the stratum of each unit, as integers from zero.
+        Returns an array of counts, one for each unit.
+        """
+        counts = np.zeros(strata.size,dtype=np.int64)
+        order = np.argsort(strata,kind='stable')
+        bounds = np.searchsorted(strata[order],np.arange(strata.max() + 2))
+        for a,b in zip(bounds[:-1],bounds[1:]):
+            counts[order[a:b]] = np.bincount(rng.integers(0,b - a,b - a),minlength=b - a)
+        return counts
+
+
+def _describe(spec):
+    if spec is None or isinstance(spec,str): return repr(spec)
+    if isinstance(spec,pd.Series): return '<Series %r by %s>' % (spec.name,list(spec.index.names))
+    if callable(spec): return '<function %s>' % getattr(spec,'__name__','?')
+    return repr(tuple(spec))
+
+
+# Households of a panel, each with all of its periods.
+panel = Resampler('i',name='panel')
+
+# Household-periods within each market-period: households that are not followed.
+repeated_cross_sections = Resampler(('i','t','m'),strata=('t','m'),name='repeated_cross_sections')
+
+_NAMED = {'panel':panel,'repeated_cross_sections':repeated_cross_sections}
+
+
+def _resampler(resampler):
+    if isinstance(resampler,Resampler): return resampler
+    try:
+        return _NAMED[resampler]
+    except (KeyError,TypeError):
+        raise ValueError("resampler must be a Resampler or one of %s; got %r.  Which is right "
+                         "depends on how the sample was drawn." % (sorted(_NAMED),resampler)) from None
+
+
+def _labels(spec,cells,what):
+    """A label for each cell, from the name of a level, several, a Series or a function."""
+    if spec is None:
+        return pd.Index(np.zeros(len(cells),dtype=np.int64))
+
+    if isinstance(spec,pd.Series):
+        names = list(spec.index.names)
+        if any(n not in cells.names for n in names):
+            raise ValueError("%s: a Series must be indexed by some of %s; this one is indexed by %s."
+                             % (what,list(cells.names),names))
+        if not spec.index.is_unique:
+            raise ValueError("%s: the index of the Series has repeated entries." % what)
+        keys = _labels(names,cells,what)
+        missing = ~keys.isin(spec.index)
+        if missing.any():
+            raise ValueError("%s: the Series has no label for %d of the %d household-periods."
+                             % (what,missing.sum(),len(cells)))
+        return pd.Index(spec.reindex(keys).to_numpy(),name=spec.name)
+
+    if callable(spec):
+        lab = spec(cells)
+        if not isinstance(lab,pd.Index): lab = pd.Index(np.asarray(lab))
+        if len(lab)!=len(cells):
+            raise ValueError("%s: the function returned %d labels for %d household-periods."
+                             % (what,len(lab),len(cells)))
+        return lab
+
+    names = [spec] if isinstance(spec,str) else list(spec)
+    if any(n not in cells.names for n in names):
+        raise ValueError("%s: %s are not all levels of %s." % (what,names,list(cells.names)))
+    if len(names)==1: return cells.get_level_values(names[0])
+    return pd.MultiIndex.from_arrays([cells.get_level_values(n) for n in names],names=names)
+
+
+class _Design:
+    """A resampler applied to the household-periods of one dataset."""
+
+    def __init__(self,resampler,y,d):
+        if y is None or d is None:
+            raise ValueError("The Regression has no data: it needs both y and d.")
+        Y = y if isinstance(y,pd.DataFrame) else y.unstack('j')
+        Y = Y.loc[Y.notna().any(axis=1)]
+        Y.index = Y.index.reorder_levels(['i','t','m'])
+        cells = Y.index
+        if not cells.is_unique:
+            raise ValueError("y has repeated household-periods.")
+        if not cells.isin(d.index).all():
+            raise ValueError("d lacks %d of the household-periods of y." % (~cells.isin(d.index)).sum())
+
+        self.resampler = resampler
+        self.Y = Y.to_numpy(dtype=float)
+        self.d = d.reindex(cells)
+        # As Index objects, so that a sample has the types of the data: the
+        # order of a categorical t is what puts its periods in sequence.
+        self.goods = Y.columns
+        self.t = cells.get_level_values('t')
+        self.m = cells.get_level_values('m')
+        self.hh,self.households = pd.factorize(cells.get_level_values('i'))
+
+        if resampler.unit is None:
+            raise ValueError("A resampler needs units: with none every sample is the data.")
+        unit = _labels(resampler.unit,cells,'unit')
+        u,units = unit.factorize()
+        s,_ = _labels(resampler.strata,cells,'strata').factorize()
+        if (u<0).any() or (s<0).any():
+            raise ValueError("%d household-periods have no unit and %d no stratum: a label is missing."
+                             % ((u<0).sum(),(s<0).sum()))
+        self.units = units.set_names(list(unit.names))
+        n = len(self.units)
+        lo,hi = np.full(n,s.max() + 1),np.full(n,-1)
+        np.minimum.at(lo,u,s)
+        np.maximum.at(hi,u,s)
+        if (lo!=hi).any():
+            raise ValueError("%d of the %d units lie in more than one stratum." % ((lo!=hi).sum(),n))
+        self.stratum = lo
+        if np.bincount(lo).max()==1:
+            raise ValueError("Every stratum holds one unit, so every sample would be the data.")
+        # Two parts of one bootstrap must have cut the data up the same way.
+        self.fingerprint = hashlib.sha1(np.concatenate([u,s]).astype(np.int64).tobytes()).hexdigest()
+
+        # The cells of each unit: order[start[g]:start[g] + size[g]].
+        self.order = np.argsort(u,kind='stable')
+        self.size = np.bincount(u,minlength=n)
+        self.start = np.cumsum(self.size) - self.size
+
+    def draw(self,rng):
+        counts = np.asarray(self.resampler.draw(rng,self.stratum))
+        return self.check(counts)
+
+    def check(self,counts):
+        counts = np.asarray(counts)
+        if counts.shape!=(len(self.units),):
+            raise ValueError("Counts for %d units; there are %d." % (counts.size,len(self.units)))
+        c = counts.astype(np.int64)
+        if (c!=counts).any() or (c<0).any() or c.sum()==0:
+            raise ValueError("Counts must be whole numbers, none negative and not all zero.")
+        return c
+
+    def sample(self,counts):
+        """The data with each unit repeated as many times as ``counts`` says.
+
+        Returns y (a Series over (i,t,m,j)), d, and ``origin``: for each
+        label i of the sample, the label of the household it is a copy of.
+        """
+        copies = np.repeat(np.arange(counts.size),counts)       # one entry for each copy of a unit
+        size = self.size[copies]
+        first = self.start[copies] - (np.cumsum(size) - size)
+        rows = self.order[np.repeat(first,size) + np.arange(size.sum())]
+
+        # A household of a unit drawn twice is two households.
+        key = np.repeat(np.arange(copies.size),size)*len(self.households) + self.hh[rows]
+        key,i = np.unique(key,return_inverse=True)
+        origin = pd.Series(self.households[key % len(self.households)],
+                           index=pd.RangeIndex(key.size,name='i'),name='origin')
+
+        t,m = self.t.take(rows),self.m.take(rows)
+        Y = self.Y[rows]
+        a,b = np.nonzero(~np.isnan(Y))
+        y = pd.Series(Y[a,b],name='y',
+                      index=pd.MultiIndex.from_arrays([i[a],t.take(a),m.take(a),self.goods.take(b)],
+                                                      names=['i','t','m','j']))
+        d = self.d.iloc[rows].set_axis(pd.MultiIndex.from_arrays([i,t,m],names=['i','t','m']),axis=0)
+
+        return y,d,origin
+
+
+def _fit(y,d,settings):
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        r = Regression(y=y,d=d,**settings)
+        r.get_pi()
+    return r
+
+
+def _same(a,b,tol=1e-6):
+    return (set(a.index)==set(b.index)
+            and np.allclose(a.reindex(b.index).to_numpy(dtype=float),b.to_numpy(dtype=float),
+                            rtol=tol,atol=tol,equal_nan=True))
+
+
+def _blocks(r,origin,statistic):
+    """The estimates recorded for one fit: beta, pi and what ``statistic`` returns."""
+    out = {'beta':r.beta,'pi':r.pi}
+    if statistic is None: return out
+
+    s = statistic(r,origin)
+    if not isinstance(s,dict): s = {'statistic':s}
+    for k,v in s.items():
+        if k in out:
+            raise ValueError("The statistic may not use the name %r: beta and pi are recorded anyway." % (k,))
+        if isinstance(v,pd.DataFrame):
+            raise TypeError("The statistic must return a Series, a number or a dict of those; "
+                            "%r is a DataFrame." % (k,))
+        out[str(k)] = v if isinstance(v,pd.Series) else pd.Series(np.atleast_1d(np.asarray(v,dtype=float)))
+    return out
+
+
+class _State:
+    """What a draw needs; made once, and sent once to each worker."""
+
+    def __init__(self,r,resampler,seed,statistic,w_solver,max_redraws):
+        attrs = r.attrs or {}
+        if attrs.get('K') is not None:
+            raise NotImplementedError("Not for a fit with K-means controls: the d it keeps is the "
+                                      "classification, and each sample would need its own.")
+        self.settings = {k:attrs[k] for k in _SETTINGS if attrs.get(k) is not None}
+        self.settings['w_solver'] = w_solver or attrs.get('w_solver') or 'lsqr'
+        self.settings['compute_se'] = False        # no bootstrap of beta inside each draw
+
+        try:
+            self.seed = int(seed)
+        except (TypeError,ValueError):
+            self.seed = -1
+        if self.seed<0 or self.seed!=seed:
+            raise ValueError("seed must be a whole number, not negative; got %r." % (seed,))
+        self.statistic = statistic
+        self.max_redraws = max_redraws
+        self.resampler = _resampler(resampler)
+        self.design = _Design(self.resampler,r.y,r.d)
+
+        # The fit itself, through the code that makes the draws.
+        y,d,origin = self.design.sample(np.ones(len(self.design.units),dtype=np.int64))
+        ref = _fit(y,d,self.settings)
+        for name in ('beta','pi'):
+            mine = getattr(r,name)
+            if mine is not None and not _same(mine,getattr(ref,name)):
+                raise ValueError("Fitting the y and d of this Regression with the settings in its attrs "
+                                 "does not reproduce its %s, so its draws would be of another estimator.  "
+                                 "(Was it fitted with other arguments, heteroskedastic=True for one?)" % name)
+        self.goods = set(ref.beta.index)
+        self.markets = set(ref.pi.index)
+
+        blocks = _blocks(ref,origin,statistic)
+        self.index = {}                             # name of each block of estimates: its labels
+        for name,x in blocks.items():
+            if not x.index.is_unique:
+                raise ValueError("The labels of %r are not unique." % name)
+            self.index[name] = x.index
+        depth = max(ix.nlevels for ix in self.index.values())
+        tuples = []
+        for name,ix in self.index.items():
+            for label in ix:
+                label = tuple(label) if ix.nlevels>1 else (label,)
+                tuples.append((name,) + label + ('',)*(depth - len(label)))
+        self.columns = pd.MultiIndex.from_tuples(tuples,names=['estimate'] + [None]*depth)
+        self.estimate = self.row(blocks)
+
+    def row(self,blocks):
+        """The estimates of one fit as one row, in the order and with the labels of the fit's."""
+        if set(blocks)!=set(self.index):
+            raise ValueError("The statistic returned %s for the fit and %s for a draw."
+                             % (sorted(set(self.index) - {'beta','pi'}),sorted(set(blocks) - {'beta','pi'})))
+        out = []
+        for name,ix in self.index.items():
+            x = blocks[name]
+            if not x.index.isin(ix).all():
+                raise ValueError("The statistic returned labels of %r for a draw that it did not return "
+                                 "for the fit: %s.  It must label its results the same way every time, "
+                                 "and not by the household labels of the sample, which are new in each."
+                                 % (name,list(x.index[~x.index.isin(ix)][:3])))
+            out.append(x.reindex(ix).to_numpy(dtype=float))
+        return np.concatenate(out)
+
+    def lost(self,r):
+        """What the fit of a sample lacks of the goods and market-periods of the fit; None if nothing."""
+        gone = self.goods.difference(r.beta.index)
+        if gone: return sorted(str(g) for g in gone)
+        if set(r.pi.index)!=self.markets: return ['a market-period']
+        return None
+
+
+def _draw(S,k):
+    """Draw number k: a function of the data, the seed and k, and of nothing else."""
+    rng = np.random.default_rng([S.seed,k])
+    lost = Counter()
+    redraws = 0
+    while True:
+        counts = S.design.draw(rng)
+        y,d,origin = S.design.sample(counts)
+        try:
+            r = _fit(y,d,S.settings)
+            gone = S.lost(r)
+        except _UNFIT as ex:                        # a sample the estimator cannot fit at all
+            gone = ['(%s: %s)' % (type(ex).__name__,str(ex)[:60])]
+        if gone is None: break
+        lost.update(gone)
+        redraws += 1
+        if redraws>S.max_redraws:
+            raise RuntimeError("Draw %d: %d samples in a row did not fit the goods of the fit; missing, "
+                               "and how often: %s.  Something is too thinly reported to be bootstrapped "
+                               "with these filters." % (k,redraws,dict(lost)))
+
+    return k,S.row(_blocks(r,origin,S.statistic)),counts,redraws,lost
+
+
+_STATE = None
+
+def _set_state(S):
+    global _STATE
+    _STATE = S
+
+def _work(k):
+    return _draw(_STATE,k)
+
+
+def bootstrap(r,resampler,draws=200,seed=0,statistic=None,workers=1,counts=True,
+              w_solver='closed_form',max_redraws=100):
+    """Bootstrap the whole estimator of a fitted ``Regression``.
+
+    Each draw resamples ``r.y`` and ``r.d``, constructs a new ``Regression``
+    from the sample with the settings recorded in ``r.attrs``, and estimates
+    beta, w and pi.  ``r`` itself is not changed; see ``Draws.attach``.
+
+    Parameters
+    ----------
+    r : Regression
+        With data.  If it is fitted, a refit of its own data has to
+        reproduce its beta and pi, or this raises.
+    resampler : ``'panel'``, ``'repeated_cross_sections'`` or a ``Resampler``
+        How the sample was drawn.  ``'panel'`` draws households (labels i)
+        with all their periods; ``'repeated_cross_sections'`` draws
+        household-periods within each (t,m).  For a sample drawn in
+        clusters, ``Resampler(unit=clusters)`` with a Series giving the
+        cluster of each household; where a label i is used for one
+        household in one market and for another in the next,
+        ``Resampler(('i','m'))``.
+    draws : int or iterable of int
+        How many draws, or which: ``range(200,400)`` for the third and
+        fourth hundred.  Draw number k uses
+        ``numpy.random.default_rng([seed, k])`` and nothing else that varies,
+        so draws made in separate calls, processes or machines are the same
+        draws, and ``combine`` puts them together.  The standard deviation
+        over n draws has a relative standard error of about 1/sqrt(2n): 5%
+        at 200.
+    seed : int
+    statistic : function of ``(r, origin)``, optional
+        Called with the ``Regression`` of each sample, and returns a Series,
+        a number, or a dict of those, labelled the same way every time (so
+        not by household: the labels i of a sample are new).  A label it
+        returned for the fit and not for a draw is missing in that draw;
+        one it did not return for the fit is an error.  ``origin`` gives,
+        for each household label i of the sample, the label of the
+        household it is a copy of, for joining to data kept outside the
+        ``Regression``.  It is called once with a refit of the data
+        themselves for the estimate.  beta and pi are recorded anyway.
+    workers : int
+        Processes to spread the draws over.  With more than one the
+        statistic and a ``Resampler`` of one's own must be importable (not
+        defined in a notebook cell or a lambda), a script should call this
+        under ``if __name__ == '__main__':``, and BLAS is best held to one
+        thread (``OPENBLAS_NUM_THREADS=1``).
+    counts : bool
+        Keep the number of times each unit is in each draw.  The sample of
+        any draw can be rebuilt from them with ``resample``, without the
+        random number generator.  They are stored in the smallest unsigned
+        integers that hold them: ``.astype(int)`` before any arithmetic.
+    w_solver : str
+        The solver for w in the draws.  ``'closed_form'`` gives the same w as
+        the default of ``Regression`` and is much faster.
+    max_redraws : int
+        The most samples that may be drawn again for one draw, because they
+        fit other goods than ``r`` or cannot be fitted, before giving up.
+
+    Returns
+    -------
+    Draws
+    """
+    S = _State(r,resampler,seed,statistic,w_solver,max_redraws)
+
+    try:
+        ks = list(range(draws)) if isinstance(draws,(int,np.integer)) else list(draws)
+        whole = all(int(k)==k for k in ks)
+    except (TypeError,ValueError):
+        whole = False
+    if not whole or not ks or min(ks)<0 or len(set(ks))!=len(ks):
+        raise ValueError("draws must be a positive whole number, or distinct draw numbers, none negative; "
+                         "got %r." % (draws,))
+    ks = [int(k) for k in ks]
+
+    if workers is None or workers<=1:
+        out = [_draw(S,k) for k in ks]
+    else:
+        try:
+            pickle.dumps((S.statistic,S.resampler))
+        except Exception as ex:
+            raise TypeError("With workers > 1 the statistic and the resampler must be importable, "
+                            "so that another process can find them: %s" % ex) from None
+        # Not fork, which is unsafe once BLAS has started threads and is no
+        # longer what Python uses by default.
+        methods = multiprocessing.get_all_start_methods()
+        context = multiprocessing.get_context('forkserver' if 'forkserver' in methods else 'spawn')
+        with ProcessPoolExecutor(max_workers=workers,mp_context=context,
+                                 initializer=_set_state,initargs=(S,)) as pool:
+            out = list(pool.map(_work,ks,chunksize=max(1,len(ks)//(8*workers))))
+
+    index = pd.Index(ks,name='draw')
+    table = pd.DataFrame(np.vstack([o[1] for o in out]),index=index,columns=S.columns)
+    C = None
+    if counts:
+        C = np.vstack([o[2] for o in out])
+        C = pd.DataFrame(C.astype(np.min_scalar_type(int(C.max()))),index=index,columns=S.design.units)
+    lost = Counter()
+    for o in out: lost.update(o[4])
+
+    recipe = {'seed':S.seed,
+              'resampler':repr(S.resampler),
+              'design':S.design.fingerprint,
+              'rng':'numpy.random.default_rng([seed, draw])',
+              'numpy':np.__version__,
+              'settings':dict(S.settings),
+              'redraws':int(sum(o[3] for o in out)),
+              'lost':dict(lost),
+              'index':dict(S.index),
+              'estimate':S.estimate}
+    result = Draws(pd.Series(S.estimate,index=S.columns),table,C,recipe)
+    result._warn()
+
+    return result
+
+
+class Draws:
+    """The draws of a bootstrap.
+
+    Attributes
+    ----------
+    draws : DataFrame
+        A row for each draw, labelled by its number, and a column for each
+        estimate.  The first level of the columns names the block ('beta',
+        'pi', and those of the statistic); the others are the block's own
+        labels, padded with '' where another block has more levels.
+    estimate : Series
+        The same estimates from the data themselves.
+    counts : DataFrame or None
+        The number of times each unit (a column) is in each draw, in small
+        unsigned integers: ``.astype(int)`` before any arithmetic.
+    recipe : dict
+        Seed, resampler, settings of the fits, the number of samples drawn
+        again (``'redraws'``) and what they lacked (``'lost'``).
+    """
+
+    def __init__(self,estimate,draws,counts,recipe):
+        self.estimate = estimate
+        self.draws = draws
+        self.counts = counts
+        self.recipe = recipe
+
+    def __repr__(self):
+        blocks = ', '.join('%s (%d)' % (k,len(ix)) for k,ix in self.recipe['index'].items())
+        return ("Draws: %d draws, seed %d, resampler %s; %d samples drawn again; estimates %s"
+                % (len(self.draws),self.recipe['seed'],self.recipe['resampler'],self.recipe['redraws'],blocks))
+
+    def _block(self,x,name):
+        try:
+            index = self.recipe['index'][name]
+        except KeyError:
+            raise KeyError("No estimate %r; there are %s." % (name,list(self.recipe['index']))) from None
+        keep = x.axes[-1].get_level_values(0)==name
+        out = x.loc[keep] if isinstance(x,pd.Series) else x.loc[:,keep]
+        return out.set_axis(index,axis=out.ndim - 1)
+
+    def get(self,name):
+        """The draws of one block of estimates, with its own labels as columns."""
+        return self._block(self.draws,name)
+
+    def point(self,name):
+        """One block of the estimates from the data themselves."""
+        return self._block(self.estimate,name).rename(name)
+
+    def se(self,name=None):
+        """Standard deviation over the draws: of one block, or of all."""
+        return (self.draws if name is None else self.get(name)).std(ddof=1)
+
+    def cov(self,name):
+        """Covariance matrix of one block over the draws."""
+        return self.get(name).cov()
+
+    def _warn(self):
+        missing = self.draws.isna().sum()[self.estimate.notna().to_numpy()]
+        if (missing>0).any():
+            warnings.warn("%d of the estimates are missing from some draws, from as many as %d of %d; "
+                          "their standard deviations are over the draws that have them."
+                          % ((missing>0).sum(),missing.max(),len(self.draws)),stacklevel=3)
+        again,n = self.recipe['redraws'],len(self.draws)
+        if again>0.1*(n + again):
+            lost = sorted(self.recipe['lost'].items(),key=lambda x: -x[1])
+            warnings.warn("%d of %d samples (%.0f%%) would not fit the goods of the fit and were drawn "
+                          "again; missing, and how often: %s.  The draws are of samples in which these "
+                          "survive the filters." % (again,n + again,100*again/(n + again),dict(lost[:5])),
+                          stacklevel=3)
+
+    def attach(self,r):
+        """Put the bootstrap into the ``Regression`` it is of.
+
+        ``r`` is fitted first if it has not been.  Sets ``r.beta_se``,
+        ``r.beta_V`` and ``r.pi_se`` to the standard deviations and
+        covariance over the draws, in place of any that are there;
+        ``r.draws`` and ``r.draw_counts`` to the draws and the counts; and
+        ``r.attrs['bootstrap']`` to the recipe.  ``get_pi`` then leaves
+        ``pi_se`` alone, and all of it is saved by ``to_pickle``.  The
+        variances that are computed on request (``pi_var``, ``sdf_mean_var``,
+        ``w_se``) still take beta as known.
+        """
+        r.get_pi()
+        if not (_same(r.beta,self.point('beta')) and _same(r.pi,self.point('pi'))):
+            raise ValueError("These draws are of another fit: their beta and pi are not this Regression's.")
+        if len(self.draws)<2:
+            raise ValueError("A standard deviation needs two draws or more.")
+
+        B,P = self.get('beta'),self.get('pi')
+        r.beta_se = B.std(ddof=1).reindex(r.beta.index).rename('beta_se')
+        r.beta_V = B.cov().reindex(index=r.beta.index,columns=r.beta.index)
+        r.pi_se = P.std(ddof=1).reindex(r.pi.index).rename('pi_se')
+        r.attrs['beta_se'] = r.attrs['pi_se'] = 'bootstrap'
+        r.attrs['bootstrap'] = dict(self.recipe)
+        r.draws = self.draws
+        r.draw_counts = self.counts
+
+        return r
+
+
+def from_regression(r):
+    """The ``Draws`` attached to a ``Regression``, as after ``read_pickle``."""
+    recipe = (r.attrs or {}).get('bootstrap')
+    if recipe is None or r.draws is None:
+        raise ValueError("No bootstrap is attached to this Regression.")
+    return Draws(pd.Series(recipe['estimate'],index=r.draws.columns),r.draws,r.draw_counts,dict(recipe))
+
+
+def combine(parts):
+    """Put together draws of one fit made in separate calls of ``bootstrap``.
+
+    They must share the seed, the resampler, its units and strata, and the
+    settings, and no draw number may appear twice.  The counts are kept if
+    every part has them.
+    """
+    parts = list(parts)
+    first = parts[0]
+    for p in parts[1:]:
+        for k in ('seed','resampler','design','settings'):
+            if p.recipe[k]!=first.recipe[k]:
+                raise ValueError("The parts differ in %s: %r and %r." % (k,first.recipe[k],p.recipe[k]))
+        if not (p.draws.columns.equals(first.draws.columns)
+                and np.allclose(p.estimate,first.estimate,rtol=1e-8,atol=1e-10,equal_nan=True)):
+            raise ValueError("The parts are not of the same fit.")
+
+    draws = pd.concat([p.draws for p in parts])
+    if not draws.index.is_unique:
+        raise ValueError("A draw number appears in more than one part.")
+    draws = draws.sort_index()
+    counts = None
+    if all(p.counts is not None for p in parts):
+        counts = pd.concat([p.counts for p in parts]).sort_index()
+        counts = counts.astype(np.min_scalar_type(int(counts.to_numpy().max())))
+
+    lost = Counter()
+    for p in parts: lost.update(p.recipe['lost'])
+    recipe = dict(first.recipe)
+    recipe['redraws'] = sum(p.recipe['redraws'] for p in parts)
+    recipe['lost'] = dict(lost)
+    recipe['numpy'] = ', '.join(sorted({p.recipe['numpy'] for p in parts}))
+    out = Draws(first.estimate,draws,counts,recipe)
+    out._warn()
+
+    return out
+
+
+def resample(r,resampler=None,counts=None,rng=None):
+    """One resampled dataset from the data of a ``Regression``.
+
+    With ``counts`` (a row of ``Draws.counts`` or of ``r.draw_counts``) the
+    sample is that of the draw they record; otherwise it is drawn with
+    ``rng``.  ``resampler`` defaults to the one recorded in ``r`` when that is
+    one of the two named ones.
+
+    Returns ``(y, d, origin)``: the sample, ready for ``Regression(y=y, d=d)``,
+    and for each of its household labels i the label of the household it is
+    a copy of.
+    """
+    if resampler is None:
+        resampler = ((r.attrs or {}).get('bootstrap') or {}).get('resampler')
+        if resampler not in _NAMED:
+            raise ValueError("Say which resampler: none of the named ones is recorded in this Regression.")
+    design = _Design(_resampler(resampler),r.y,r.d)
+
+    if counts is None:
+        counts = design.draw(np.random.default_rng(rng))
+    elif isinstance(counts,pd.Series):
+        if not (counts.index.isin(design.units).all() and len(counts)==len(design.units)):
+            raise ValueError("The counts are not labelled by the units of this resampler.")
+        counts = design.check(counts.reindex(design.units).to_numpy())
+    else:
+        counts = design.check(counts)
+
+    return design.sample(counts)
 #+end_src
 * Example of Use
 ** Artificial Data & Test
@@ -5187,4 +5981,392 @@ if __name__ == '__main__':
     test_edge_cases()
     test_regression_methods()
     print("ok")
+#+end_src
+** Tests for the bootstrap
+These check the mechanics of =cfe.bootstrap= on a small simulated
+panel: that a sample is the data with units repeated, that a draw
+depends on the seed and its number only, that the counts replay a draw,
+that goods are held fixed, and that what =attach= puts in a =Regression=
+survives =get_pi= and a pickle.  Whether the standard errors are the
+right size is a question for a Monte Carlo over samples, which is too
+slow for the suite; its results are quoted in the section on the
+bootstrap and recorded in the project ledger.
+#+begin_src python :tangle ../cfe/test/test_bootstrap.py
+import io
+import warnings
+import numpy as np
+import pandas as pd
+import pytest
+import cfe
+from cfe import dgp
+from cfe import bootstrap as bs
+
+
+def _data(N=80, T=3, J=6, seed=7, thin=None):
+    rng = np.random.default_rng(seed)
+    w = dgp.welfare_panel(N, T, var=0.3, rho=0.25, wbar=rng.normal(0, 0.2, T), rng=rng)
+    obs = rng.random((N, T, J)) < 0.7
+    if thin is not None:
+        obs[:, :, 0] = False
+        obs[:thin, :, 0] = True                      # the first good, from the first households only
+    y, d, truth = dgp.frisch_panel(np.linspace(0.4, 1.3, J), w, pi=rng.normal(0, 0.2, T), obs=obs,
+                                   sd_e=0.5, rng=1)
+    return y, d
+
+
+def _fit(y, d):
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        r = cfe.Regression(y=y, d=d, w_solver='closed_form')
+        r.get_pi()
+    return r
+
+
+_FITTED = {}
+
+def _fitted():
+    """A fit that the tests share and do not change."""
+    if not _FITTED: _FITTED['r'] = _fit(*_data())
+    return _FITTED['r']
+
+
+def _mean_w(r, origin):
+    """A statistic that joins the sample to something kept outside it."""
+    w = r.w.groupby('i').mean()
+    return {'slope': np.polyfit(_X.reindex(origin.reindex(w.index)).to_numpy(), w.to_numpy(), 1)[0],
+            'wbar': r.w.groupby(['t', 'm']).mean()}
+
+_X = pd.Series(np.random.default_rng(5).normal(size=80), index=pd.RangeIndex(80, name='i'))
+
+
+def test_sample_is_the_data_repeated():
+    r = _fitted()
+    hh = r.y.index.get_level_values('i').unique()
+
+    # Every unit once: the data, under new labels.
+    y, d, origin = bs.resample(r, 'panel', counts=np.ones(len(hh), dtype=int))
+    back = y.rename(index=origin.to_dict(), level='i').sort_index()
+    assert back.index.equals(r.y.sort_index().index) and np.array_equal(back.to_numpy(), r.y.sort_index().to_numpy())
+    assert len(d) == len(r.y.groupby(['i', 't', 'm']).size()) and set(d.index) == set(y.index.droplevel('j'))
+
+    # The first household twice, the second not at all.
+    counts = pd.Series(1, index=hh)
+    counts.iloc[0], counts.iloc[1] = 2, 0
+    y, d, origin = bs.resample(r, 'panel', counts=counts)
+    assert (origin == hh[0]).sum() == 2 and (origin == hh[1]).sum() == 0 and len(origin) == len(hh)
+    first = r.y.xs(hh[0], level='i').sort_index()
+    for i in origin.index[origin == hh[0]]:
+        copy = y.xs(i, level='i').sort_index()
+        assert copy.index.equals(first.index) and np.array_equal(copy.to_numpy(), first.to_numpy())
+    assert y.index.is_unique and d.index.is_unique
+    assert set(d.index) == set(y.index.droplevel('j'))
+
+    with pytest.raises(ValueError):
+        bs.resample(r, 'panel', counts=counts.iloc[1:])
+    with pytest.raises(ValueError):
+        bs.resample(r, 'panel', counts=-np.ones(len(hh)))
+    with pytest.raises(ValueError):
+        bs.resample(r)                               # no bootstrap attached, so no resampler recorded
+
+
+def _mean_log_sdf(r, origin):
+    return r.log_sdf(lag=1).groupby(['t', 'm'], observed=True).mean().dropna()
+
+
+def test_a_sample_has_the_types_of_the_data():
+    # Periods that are in sequence only by the order of a categorical: lost, the
+    # lag of a household would be taken alphabetically.
+    order = ['baseline', 'midline', 'endline']
+    def named(x):
+        levels = [x.index.get_level_values(n) for n in x.index.names]
+        levels[1] = pd.CategoricalIndex([order[t] for t in levels[1]], categories=order, ordered=True)
+        return x.set_axis(pd.MultiIndex.from_arrays(levels, names=x.index.names), axis=0)
+    y, d = _data()
+    r = _fit(named(y), named(d))
+
+    ys, ds, origin = bs.resample(r, 'panel', rng=0)
+    for x in (ys, ds):
+        t = x.index.get_level_values('t')
+        assert isinstance(t.dtype, pd.CategoricalDtype) and t.dtype.ordered and list(t.categories) == order
+    assert ys.index.get_level_values('j').dtype == r.y.index.get_level_values('j').dtype
+
+    b = bs.bootstrap(r, 'panel', draws=2, seed=0, statistic=_mean_log_sdf)
+    own = _mean_log_sdf(r, None)
+    assert list(own.index.get_level_values('t')) == ['midline', 'endline']
+    assert b.point('statistic').index.equals(own.index) and np.allclose(b.point('statistic'), own)
+
+
+def test_resamplers_draw_whole_units_within_strata():
+    r = _fitted()
+    cells = r.y.groupby(['i', 't', 'm']).size().index
+    periods = cells.to_frame(index=False).groupby('i').size()
+
+    # A panel: every household of the sample has all the periods of the one it copies.
+    y, d, origin = bs.resample(r, 'panel', rng=0)
+    assert len(origin) == len(periods)
+    assert (d.groupby('i').size().to_numpy() == periods.reindex(origin.to_numpy()).to_numpy()).all()
+    assert origin.nunique() < len(origin)             # some household is there twice
+
+    # Repeated cross-sections: as many household-periods in each market-period, no household followed.
+    y, d, origin = bs.resample(r, 'repeated_cross_sections', rng=0)
+    assert (d.groupby('i').size() == 1).all()
+    assert (d.groupby(['t', 'm']).size().sort_index().to_numpy()
+            == pd.Series(1, index=cells).groupby(['t', 'm']).size().sort_index().to_numpy()).all()
+
+    # Clusters of ten households in two arms: whole clusters, and as many from each arm.
+    hh = periods.index
+    cluster = pd.Series(np.arange(len(hh))//10, index=hh, name='cluster')
+    arm = (cluster % 2).rename('arm')
+    b = bs.bootstrap(r, bs.Resampler(unit=cluster, strata=arm), draws=3, seed=2)
+    assert list(b.counts.columns) == sorted(cluster.unique()) and b.counts.columns.name == 'cluster'
+    assert bs.bootstrap(r, 'repeated_cross_sections', draws=2).counts.columns.names == ['i', 't', 'm']
+    assert (b.counts.T.groupby(lambda c: c % 2).sum() == 4).all().all()
+    y, d, origin = bs.resample(r, bs.Resampler(unit=cluster, strata=arm), counts=b.counts.loc[0])
+    households = origin.map(cluster).value_counts().reindex(b.counts.columns, fill_value=0)
+    assert (households.to_numpy() == 10*b.counts.loc[0].to_numpy().astype(int)).all()
+
+    with pytest.raises(ValueError):                   # a household is in every period
+        bs.bootstrap(r, bs.Resampler('i', strata='t'), draws=2)
+    with pytest.raises(ValueError):
+        bs.bootstrap(r, bs.Resampler(unit=cluster.iloc[1:]), draws=2)
+    with pytest.raises(ValueError):
+        bs.bootstrap(r, None, draws=2)
+    # A household with no stratum would be in no sample; units that are never left out are no resampling.
+    nowhere = arm.astype(object)
+    nowhere.iloc[:20] = np.nan
+    with pytest.raises(ValueError, match='label is missing'):
+        bs.bootstrap(r, bs.Resampler('i', strata=nowhere), draws=2)
+    with pytest.raises(ValueError):
+        bs.bootstrap(r, bs.Resampler(None), draws=2)
+    with pytest.raises(ValueError, match='one unit'):
+        bs.bootstrap(r, bs.Resampler('i', strata='i'), draws=2)
+
+
+def test_a_draw_depends_on_the_seed_and_its_number_only():
+    r = _fitted()
+    whole = bs.bootstrap(r, 'panel', draws=6, seed=3)
+    assert list(whole.draws.index) == list(range(6)) and whole.draws.notna().all().all()
+    assert whole.counts.shape == (6, 80) and (whole.counts.sum(axis=1) == 80).all()
+
+    parts = bs.combine([bs.bootstrap(r, 'panel', draws=range(3, 6), seed=3),
+                        bs.bootstrap(r, 'panel', draws=range(0, 3), seed=3)])
+    assert parts.draws.equals(whole.draws) and parts.counts.equals(whole.counts)
+
+    spread = bs.bootstrap(r, 'panel', draws=6, seed=3, workers=2)
+    assert spread.draws.equals(whole.draws) and spread.counts.equals(whole.counts)
+
+    other = bs.bootstrap(r, 'panel', draws=3, seed=4)
+    assert not np.allclose(other.draws, whole.draws.iloc[:3])
+    with pytest.raises(ValueError):
+        bs.combine([whole, other])                    # another seed
+    with pytest.raises(ValueError):
+        bs.combine([whole, whole])                    # the same draws twice
+    # Two ways of cutting the data up that go by one name.
+    hh = r.y.index.get_level_values('i').unique()
+    tens = bs.Resampler(pd.Series(np.arange(len(hh))//10, index=hh, name='cluster'))
+    eights = bs.Resampler(pd.Series(np.arange(len(hh)) % 8, index=hh, name='cluster'))
+    assert repr(tens) == repr(eights)
+    with pytest.raises(ValueError, match='design'):
+        bs.combine([bs.bootstrap(r, tens, draws=[0], seed=3), bs.bootstrap(r, eights, draws=[1], seed=3)])
+    for draws in (0, [1.5], 2.0, [2, 2], [-1]):
+        with pytest.raises(ValueError):
+            bs.bootstrap(r, 'panel', draws=draws)
+    with pytest.raises(TypeError):                    # another process could not find it
+        bs.bootstrap(r, 'panel', draws=2, workers=2, statistic=lambda r, origin: 1.)
+
+
+def test_counts_replay_a_draw():
+    r = _fitted()
+    b = bs.bootstrap(r, 'repeated_cross_sections', draws=3, seed=1)
+    assert b.counts.shape[1] == len(r.y.groupby(['i', 't', 'm']).size())
+    y, d, origin = bs.resample(r, 'repeated_cross_sections', counts=b.counts.loc[2])
+    again = _fit(y, d)
+    assert np.allclose(again.beta, b.get('beta').loc[2], rtol=1e-12, atol=1e-12)
+    assert np.allclose(again.pi, b.get('pi').loc[2], rtol=1e-12, atol=1e-12)
+    assert bs.bootstrap(r, 'panel', draws=2, counts=False).counts is None
+
+
+class _Scripted(bs.Resampler):
+    """Every other sample leaves out the households that report the first good."""
+
+    def __init__(self, without):
+        super().__init__('i', name='scripted')
+        self.without, self.calls = without, 0
+
+    def draw(self, rng, strata):
+        self.calls += 1
+        return np.where(self.without, 0, 2) if self.calls % 2 else np.ones(strata.size, dtype=int)
+
+
+def test_goods_are_held_fixed():
+    r = _fit(*_data(thin=30))
+    goods = r.beta.index
+    assert len(goods) == 6
+    hh = r.y.index.get_level_values('i').unique()
+    reports = np.isin(hh, r.y.xs(goods[0], level='j').index.get_level_values('i').unique())
+    assert reports.sum() == 30
+
+    # A sample without those households fits five goods, and is drawn again.
+    y, d, origin = bs.resample(r, 'panel', counts=np.where(reports, 0, 2))
+    assert len(_fit(y, d).beta) == 5
+
+    with pytest.warns(UserWarning, match='drawn again'):
+        b = bs.bootstrap(r, _Scripted(reports), draws=4, seed=0, w_solver=None)
+    assert b.recipe['redraws'] == 4 and b.recipe['lost'] == {goods[0]: 4}
+    assert b.get('beta').columns.equals(goods) and b.draws.notna().all().all()
+    # The samples kept are the data themselves.
+    assert np.allclose(b.draws, np.tile(b.estimate.to_numpy(), (4, 1)), rtol=1e-10, atol=1e-10)
+    assert np.allclose(b.point('beta'), r.beta) and np.allclose(b.point('pi'), r.pi)
+
+    with pytest.raises(RuntimeError, match='thinly'):
+        bs.bootstrap(r, _Scripted(reports), draws=2, max_redraws=0)
+
+
+def test_a_sample_that_cannot_be_fitted_is_drawn_again():
+    # The estimator gives up on some samples with an assertion, for one: a
+    # market-period that is copies of a single household.
+    r = _fitted()
+    fit, calls = bs._fit, []
+    def sometimes(y, d, settings):
+        calls.append(len(d))
+        if len(calls) == 2: raise AssertionError("Non-positive estimates of pi_se?!")
+        return fit(y, d, settings)
+    bs._fit = sometimes
+    try:
+        with pytest.warns(UserWarning, match='drawn again'):
+            b = bs.bootstrap(r, 'panel', draws=2, seed=0)
+    finally:
+        bs._fit = fit
+    assert len(calls) == 4 and b.recipe['redraws'] == 1
+    assert list(b.recipe['lost']) == ['(AssertionError: Non-positive estimates of pi_se?!)']
+    assert b.draws.notna().all().all()
+    # The draw that was not disturbed is the one an undisturbed run makes.
+    assert b.draws.loc[[1]].equals(bs.bootstrap(r, 'panel', draws=[1], seed=0).draws)
+
+
+def test_statistic_and_origin():
+    r = _fitted()
+    b = bs.bootstrap(r, 'panel', draws=4, seed=0, statistic=_mean_w)
+    assert list(b.recipe['index']) == ['beta', 'pi', 'slope', 'wbar']
+    assert b.get('wbar').columns.equals(r.w.groupby(['t', 'm']).mean().index)
+    assert b.get('slope').shape == (4, 1) and b.se('wbar').shape == (3,)
+    assert b.draws['beta'].shape == (4, 6)
+
+    # The estimate is the statistic of the fit itself, each household its own origin.
+    hh = r.w.index.get_level_values('i').unique()
+    own = _mean_w(r, pd.Series(hh, index=hh))
+    assert np.isclose(b.point('slope').iloc[0], own['slope'])
+    assert np.allclose(b.point('wbar'), own['wbar'])
+    assert np.allclose(b.point('beta'), r.beta) and np.allclose(b.point('pi'), r.pi)
+    assert b.se().shape == (13,) and (b.se() > 0).all()
+    assert np.allclose(np.diag(b.cov('pi')), b.se('pi')**2)
+
+    with pytest.raises(KeyError):
+        b.get('gamma')
+    with pytest.raises(ValueError):
+        bs.bootstrap(r, 'panel', draws=2, statistic=lambda r, origin: {'beta': 1.})
+    with pytest.raises(TypeError):
+        bs.bootstrap(r, 'panel', draws=2, statistic=lambda r, origin: r.d)
+
+    # Called once for the fit and once for each draw.
+    calls = []
+    def counted(r, origin):
+        calls.append(len(origin))
+        return r.w.mean()
+    bs.bootstrap(r, 'panel', draws=3, statistic=counted)
+    assert len(calls) == 4
+
+    # A label the fit had and a draw lacks is missing there, and that is said;
+    # a label the fit did not have is an error.
+    def by_group(r, origin):
+        w = r.w.groupby('i').mean()
+        return w.groupby(np.where(origin.reindex(w.index) == hh[0], 'one', 'rest')).mean()
+    class Without(bs.Resampler):
+        def draw(self, rng, strata):
+            counts = np.ones(strata.size, dtype=int)
+            counts[0], counts[1] = 0, 2
+            return counts
+    with pytest.warns(UserWarning, match='missing from some draws'):
+        g = bs.bootstrap(r, Without('i', name='without'), draws=2, statistic=by_group)
+    assert np.isfinite(g.point('statistic')).all() and list(g.point('statistic').index) == ['one', 'rest']
+    assert g.get('statistic')['one'].isna().all() and g.get('statistic')['rest'].notna().all()
+    def renamed(r, origin):
+        calls.append(0)
+        return pd.Series([1.], index=['call %d' % len(calls)])
+    with pytest.raises(ValueError, match='same way every time'):
+        bs.bootstrap(r, 'panel', draws=2, statistic=renamed)
+
+
+def test_attach_survives_get_pi_and_pickle():
+    y, d = _data()
+    r = _fit(y, d)
+    without_beta = r.pi_se.copy()
+    assert r.draws is None and r.draw_counts is None and r.attrs['pi_se'] == 'pi_var'
+
+    b = bs.bootstrap(r, 'panel', draws=8, seed=3)
+    assert r.draws is None and r.attrs['pi_se'] == 'pi_var'          # r is not changed until asked
+    assert b.attach(r) is r
+    assert r.attrs['pi_se'] == 'bootstrap' and r.attrs['beta_se'] == 'bootstrap'
+    assert r.beta_se.index.equals(r.beta.index) and np.allclose(r.beta_se, b.se('beta'))
+    assert np.allclose(np.diag(r.beta_V), r.beta_se**2) and np.allclose(r.beta_V, r.beta_V.T)
+    assert r.pi_se.index.equals(r.pi.index) and r.pi_se.name == 'pi_se'
+    assert np.allclose(r.pi_se, b.se('pi')) and not np.allclose(r.pi_se, without_beta)
+
+    r.get_pi()                                        # leaves a bootstrap pi_se alone
+    assert np.allclose(r.pi_se, b.se('pi'))
+    assert np.allclose(np.sqrt(r.pi_var()).reindex(r.pi.index), without_beta)   # on request, beta known as before
+    assert r.get_beta(compute_se=True) is r.beta and np.allclose(r.beta_se, b.se('beta'))
+
+    buf = io.BytesIO()
+    r.to_pickle(buf)
+    buf.seek(0)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        new = cfe.read_pickle(buf)
+    new.get_pi()
+    assert new.pi_se.equals(r.pi_se) and new.beta_se.equals(r.beta_se) and new.beta_V.equals(r.beta_V)
+    assert new.draws.equals(b.draws) and new.draw_counts.equals(b.counts)
+    assert new.attrs['bootstrap']['seed'] == 3 and new.attrs['bootstrap']['resampler'] == 'panel'
+
+    back = bs.from_regression(new)
+    assert back.estimate.equals(b.estimate) and back.get('pi').equals(b.get('pi'))
+    # The sample of a draw, from the counts in the file and nothing else.
+    y5, d5, origin = bs.resample(new, counts=new.draw_counts.loc[5])
+    assert np.allclose(_fit(y5, d5).pi, b.get('pi').loc[5], rtol=1e-12, atol=1e-12)
+
+    with pytest.raises(ValueError):                   # draws of another fit
+        b.attach(_fit(*_data(seed=8)))
+    with pytest.raises(ValueError):
+        bs.from_regression(_fitted())
+
+
+def test_refuses_a_fit_it_cannot_reproduce():
+    y, d = _data()
+    r = _fit(y, d)
+    r.beta = r.beta*1.05
+    with pytest.raises(ValueError, match='reproduce'):
+        bs.bootstrap(r, 'panel', draws=2)
+    r = _fit(y, d)
+    r.attrs['K'] = 2
+    with pytest.raises(NotImplementedError):
+        bs.bootstrap(r, 'panel', draws=2)
+    # Not yet fitted: nothing to reproduce, and the estimate is the refit's.
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        new = cfe.Regression(y=y, d=d, w_solver='closed_form')
+    b = bs.bootstrap(new, 'panel', draws=2)
+    assert new.beta is None and np.allclose(b.point('beta'), _fitted().beta)
+
+
+if __name__ == '__main__':
+    test_sample_is_the_data_repeated()
+    test_a_sample_has_the_types_of_the_data()
+    test_resamplers_draw_whole_units_within_strata()
+    test_a_draw_depends_on_the_seed_and_its_number_only()
+    test_counts_replay_a_draw()
+    test_goods_are_held_fixed()
+    test_a_sample_that_cannot_be_fitted_is_drawn_again()
+    test_statistic_and_origin()
+    test_attach_survives_get_pi_and_pickle()
+    test_refuses_a_fit_it_cannot_reproduce()
 #+end_src
