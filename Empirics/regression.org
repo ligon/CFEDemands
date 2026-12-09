@@ -2366,7 +2366,17 @@ def missing_correction(y,d,K=None,min_obs=None):
 * Validate
 #+begin_src python
 
-def validate(y,pi,Ar,d,w,beta,gamma,GramSchmidt=False):
+def validate(y,pi,Ar,d,w,beta,gamma,GramSchmidt=False,gamma_d=None):
+    """Regress y, good by good, on the fitted components Ar, pi, gamma'd and beta*w.
+
+    Returns the coefficients (goods by component) and the regressors.
+
+    gamma_d : Series (i,t,m,j), optional
+        The fitted values of the characteristics.  Pass them when gamma
+        comes from a linear fit: that fit centers d, so d@gamma computed
+        here from the raw d is off by a constant for each good, which the
+        regression (it has no intercept) cannot absorb.
+    """
     def ols(x):
         y = x['y']
         x = x.drop('y',axis=1)
@@ -2379,7 +2389,9 @@ def validate(y,pi,Ar,d,w,beta,gamma,GramSchmidt=False):
 
     X = pd.merge(Ar.reset_index('j'),pi,on=['t','m']).reset_index().set_index(['t','m','j'])
 
-    if gamma.index.name=='tau':
+    if gamma_d is not None:
+        gamma_d = gamma_d.copy()
+    elif gamma.index.name=='tau':
         gamma_d = pd.DataFrame(d).join(gamma,on='tau')
         gamma_d.columns.name = 'j'
         gamma_d = gamma_d.drop('tau',axis=1)
@@ -2398,7 +2410,10 @@ def validate(y,pi,Ar,d,w,beta,gamma,GramSchmidt=False):
     else:
         X = pd.merge(X.reset_index('j'),gamma_d.reset_index(['i']),left_on=['t','m'],right_on=['t','m'],how='outer')
 
-    X = X.rename(columns={('i',''):'i'}) # Deal with bug in reset_index for sparse matrices?
+    # Deal with bug in reset_index for sparse matrices?  (Only if the column
+    # is there: pandas 3 cannot look a tuple up among string labels.)
+    if any(isinstance(c,tuple) for c in X.columns):
+        X = X.rename(columns={('i',''):'i'})
 
     X = X.reset_index().set_index(['i','t','m','j'])
 
@@ -2976,14 +2991,23 @@ class Regression:
 *** Validation
 #+begin_src python
     def validate(self,rectify=False,GramSchmidt=False,verbose=False):
+        """Regress y, good by good, on the four fitted components.
+
+        Returns a DataFrame of coefficients, goods by component (``Ar``,
+        ``pi``, ``gamma_d`` and ``bw``, the last being beta*w).  A
+        coefficient of one says the residual is orthogonal to that
+        component within the good; with every good observed and a constant
+        as the only characteristic all of them are one.
+        """
         B,X = validate(self.y,
-                       self.pi,
-                       self.Ar,
+                       self.get_pi(verbose=verbose),
+                       self.get_Ar(verbose=verbose),
                        self.d,
-                       self.w,
-                       self.beta,
-                       self.gamma,
-                       GramSchmidt=GramSchmidt)
+                       self.get_w(verbose=verbose),
+                       self.get_beta(verbose=verbose),
+                       self.get_gamma(verbose=verbose),
+                       GramSchmidt=GramSchmidt,
+                       gamma_d=self.get_gamma_d(verbose=verbose))
 
         # Re-orthogonalize
         if rectify:
@@ -3005,6 +3029,77 @@ class Regression:
                     self.gamma_se = self.gamma_se*np.abs(B['gamma_d'])
         return B
 #+end_src
+**** Test
+#+begin_src python :tangle ../cfe/test/test_validate.py
+import warnings
+import numpy as np
+import pandas as pd
+from cfe import dgp
+import cfe.regression as rgsn
+from cfe.regression import Mpi, estimate_w, estimate_pi
+
+
+def _fit(seed=0, N=150, T=3, J=6, p_obs=0.7):
+    rng = np.random.default_rng(seed)
+    beta = np.linspace(0.4, 1.3, J)
+    w = dgp.welfare_panel(N, T, wbar=rng.normal(0, 0.2, T), rng=rng)
+    y, d, truth = dgp.frisch_panel(beta, w, pi=rng.normal(0, 0.2, T), A=rng.normal(0, 0.1, (T, J)),
+                                   p_obs=p_obs, sd_e=np.linspace(0.3, 0.7, J), rng=rng)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        r = rgsn.Regression(y=y, d=d, w_solver='closed_form')
+        r.get_pi()
+    return r
+
+
+def test_validate_reports_coefficients():
+    r = _fit()
+    keep = {a: getattr(r, a).copy() for a in ('beta', 'gamma', 'gamma_d', 'w', 'Ar', 'pi', 'e3')}
+    B = r.validate()
+    assert list(B.index) == list(r.beta.index)
+    assert set(B.columns) == {'Ar', 'pi', 'gamma_d', 'bw'}
+    assert np.isfinite(B.to_numpy()).all()
+    assert (np.abs(B[['bw', 'gamma_d']] - 1) < 0.5).all().all()
+    # It reports; nothing is changed.
+    for a, x in keep.items():
+        assert getattr(r, a).equals(x), a
+    # Called on a fresh object it computes what it needs.
+    r1 = rgsn.Regression(y=r.y, d=r.d, w_solver='closed_form')
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        assert np.allclose(r1.validate(), B)
+    # With every good observed the fit is least squares good by good, and
+    # every coefficient is one.
+    assert np.allclose(_fit(p_obs=1.).validate(), 1., atol=1e-8)
+
+
+def test_validate_uses_the_fitted_characteristics():
+    # One market-period and every good observed: the fit is then least
+    # squares good by good, so the validation regression must reproduce it.
+    rng = np.random.default_rng(3)
+    J = 6
+    beta = np.linspace(0.4, 1.3, J)
+    w = dgp.welfare_panel(200, 1, rng=rng)
+    y, d, truth = dgp.frisch_panel(beta, w, sd_e=0.4, rng=rng)
+    x = pd.Series(3. + rng.normal(0, 1, len(d)), index=d.index)     # mean far from zero
+    y = y + np.linspace(-0.3, 0.3, J)[pd.factorize(y.index.get_level_values('j'), sort=True)[0]] \
+        * x.reindex(y.index.droplevel('j')).to_numpy()
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        r = rgsn.Regression(y=y, d=d.assign(x=x), w_solver='closed_form')
+        yhat = r.get_predicted_log_expenditures(fill_missing=False)
+        r.validate()                                                 # runs with characteristics
+        fitted = {}
+        for name, gd in (('fitted', r.gamma_d), ('raw', None)):
+            B, X = rgsn.validate(r.y, r.pi, r.Ar, r.d, r.w, r.beta, r.gamma, gamma_d=gd)
+            cols = ['Ar', 'pi', 'gamma_d', 'bw']
+            b = B.reindex(X.index.get_level_values('j'))[cols].to_numpy()
+            fitted[name] = pd.Series((X[cols].to_numpy()*b).sum(axis=1), index=X.index)
+    gap = lambda f: np.abs(f - yhat.reindex(f.index)).max()
+    assert gap(fitted['fitted']) < 1e-8
+    assert gap(fitted['raw']) > 1e-3          # d@gamma from the raw d is not what was fitted
+#+end_src
+
 *** Measures of Fit
 #+begin_src python
 
