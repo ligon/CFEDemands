@@ -748,13 +748,13 @@ heteroskedasticity-robust.
 
 How the per-good error variance $\sigma_{cj}^2$ is estimated is governed by
 the =cov= argument:
-- =hc0= (legacy default) :: White single residual, $\hat\sigma_{cj}^2=e_{cj}^2$.  No leverage correction; biased low at finite $J$.  Selected when =cov= is left unset, but with a =DeprecationWarning= --- it is retained as the default only for continuity with existing downstream users, and is slated to change to =hc2=.
+- =hc0= :: White single residual, $\hat\sigma_{cj}^2=e_{cj}^2$.  No leverage correction; biased low at finite $J$.  The function =w_var= selects it when =cov= is left unset, with a =DeprecationWarning=, for continuity with existing downstream users; the method =Regression.w_se= does not (see =good=).
 - =hc1= :: HC0 scaled by $|O_c|/(|O_c|-1)$.
-- =hc2= :: $e_{cj}^2/(1-h_{cj})$ --- exactly unbiased under homoskedasticity, still robust.  Recommended.
+- =hc2= :: $e_{cj}^2/(1-h_{cj})$ --- exactly unbiased under homoskedasticity, still robust.  It rests on each cell's own residuals, and with few goods in a cell those are few (see =good=).
 - =hc3= :: $e_{cj}^2/(1-h_{cj})^2$; jackknife-style, conservative.
 - =homoskedastic= :: a single pooled $\hat\sigma^2=\sum e_{cj}^2/\sum_c(|O_c|-1)$ (proper degrees of freedom), reducing the formula to $\hat\sigma^2/\sum_{j\in O_c}\beta_j^2$.
 - =pooled= :: $\hat\sigma_{cj}^2=\Var_i(e)$ within $(t,m,j)$ --- robust to heteroskedasticity across goods and markets, pooled across households so the per-cell estimate is stable (good for inverse-variance weighting downstream).  Not leverage-corrected, so it shares HC0's mild finite-$J$ downward bias.
-- =good= :: one $\sigma_j^2$ per good, pooled across households and periods and solved from the residuals with the projection allowed for exactly (see the section on the variance of a change in $\hat w$).  Unbiased when variances differ across goods but not across households, and stable where =hc2= is not: with the handful of goods a cell typically observes, intervals built on =hc2= cover well under their nominal rate.
+- =good= :: one $\sigma_j^2$ per good, pooled across households and periods and solved from the residuals with the projection allowed for exactly (see the section on the variance of a change in $\hat w$).  Unbiased when variances differ across goods but not across households, and stable where =hc2= is not: with the handful of goods a cell typically observes, intervals built on =hc2= cover well under their nominal rate.  It is the default of =Regression.w_se= and of everything built on the w-stage below (=pi_var=, =sdf_var= and the rest); it needs $(i,t,m)$ on the index of the residuals.
 
 All options share the same scale and missing-data handling; they differ
 only in how $\hat\sigma_{cj}^2$ is estimated and corrected.
@@ -791,14 +791,16 @@ def w_var(e,beta,cov=None,min_goods=2):
     cov : {'hc0','hc1','hc2','hc3','homoskedastic','pooled','good'}, optional
         Estimator for the per-good error variance sigma_cj^2.  Leaving it
         unset selects 'hc0' and raises a DeprecationWarning, because that
-        default is biased low and is slated to change to 'hc2'; pass cov
-        explicitly to silence the warning.
+        default is biased low; pass cov explicitly to silence the warning.
+        ``Regression.w_se`` uses 'good', which needs (i,t,m) on the index
+        of the residuals.
 
         - 'hc0' (legacy default) : White single residual, sigma_cj^2 = e_cj^2
                             (no leverage correction; biased low at finite J).
         - 'hc1'           : HC0 times |O_c|/(|O_c|-1).
         - 'hc2'           : e_cj^2/(1-h_cj); unbiased under homoskedasticity,
-                            still robust.  Recommended.
+                            still robust, but noisy with few goods in a
+                            cell.
         - 'hc3'           : e_cj^2/(1-h_cj)^2; conservative.
         - 'homoskedastic' : single pooled sigma^2 with proper d.o.f.
         - 'pooled'        : Var_i(e) within (t,m,j), pooled across
@@ -822,9 +824,10 @@ def w_var(e,beta,cov=None,min_goods=2):
     if cov is None:
         warnings.warn(
             "w_var default cov='hc0' is biased low at finite J (coverage ~0.78 "
-            "with complete data, worse under missing goods) and is slated to "
-            "change to 'hc2'.  Pass cov explicitly to silence this warning: "
-            "'hc2' (recommended) or 'hc0' (legacy behavior).",
+            "with complete data, worse under missing goods).  Pass cov "
+            "explicitly to silence this warning: 'good' (what Regression.w_se "
+            "uses; it needs (i,t,m) on the index), 'hc2' (each cell's own "
+            "residuals) or 'hc0' (legacy behavior).",
             DeprecationWarning, stacklevel=2)
         cov = 'hc0'
 
@@ -2740,30 +2743,28 @@ class Regression:
 
         return self.beta_se
 
-    def w_se(self,cov=None):
+    def w_se(self,cov='good'):
         """Compute standard errors of estimated ws.
 
-        NOTE: leaving ``cov`` unset selects the legacy ``'hc0'`` estimator and
-        raises a DeprecationWarning.  HC0 is biased *low* at finite J because
-        the w-residuals come from a projection (the beta-direction is fitted
-        out): coverage ratios run ~0.78 with complete data and worse under
-        missing goods (~0.6 at 30% missing, ~0.4 at 50%).  It is retained as
-        the default only for continuity with existing downstream code.  Pass
-        ``cov='hc2'`` for the leverage-corrected estimator, which is unbiased
-        and remains heteroskedasticity-robust.
+        This is the error that comes from the household's own goods.  The
+        error of its market-period's intercept, which the households of a
+        market-period share, is not in it; ``level_var`` has both.
 
         - cov :: Per-good error-variance estimator passed to ``w_var``; one
-          of 'hc0' (legacy default), 'hc1', 'hc2' (recommended), 'hc3',
-          'homoskedastic', 'pooled', or 'good'.
-        """
-        if cov is None:
-            warnings.warn(
-                "w_se default cov='hc0' is biased low at finite J and is slated "
-                "to change to 'hc2'.  Pass cov explicitly to silence this "
-                "warning: 'hc2' (recommended) or 'hc0' (legacy behavior).",
-                DeprecationWarning, stacklevel=2)
-            cov = 'hc0'
+          of 'good' (the default), 'hc0', 'hc1', 'hc2', 'hc3',
+          'homoskedastic' or 'pooled'.
 
+        'good' pools each good's error variance over households.  The 'hc'
+        estimators use each cell's own residuals instead, and those are few
+        when a cell reports few goods: with about five, intervals built on
+        'hc2' covered 0.84 to 0.85 at a nominal 0.95 in simulation, and
+        those built on 'good' 0.95.
+
+        Until December 2026 the default was 'hc0', with a
+        DeprecationWarning.  HC0 is biased low because the residuals come
+        from a projection (the beta-direction is fitted out): its variance
+        was about 0.6 of the true one in the same simulations.
+        """
         beta = self.get_beta()
 
         if self.e3 is None: self.get_w()
@@ -5079,6 +5080,12 @@ def test_regression_methods():
     assert 'all' in r.split_goods_check(k=k, splits=5).index
     assert r.split_goods_check(k=k, splits=5, outlier=2.).loc['all', 'outliers'] > 0.02
     assert np.allclose(r.w_se(cov='good')**2, w_var(r.e3, r.beta, cov='good'), equal_nan=True)
+    # w_se: the per-good estimate unless another is named, and with no warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        se = r.w_se()
+    assert se.equals(r.w_se(cov='good'))
+    assert (se**2).mean() > 1.2*(r.w_se(cov='hc0')**2).mean()
     C = r.cross_good_autocov(lags=(0, 1))
     assert C.loc[0, 'w'] > C.loc[1, 'w'] > 0
 
