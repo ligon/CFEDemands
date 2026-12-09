@@ -2006,7 +2006,7 @@ def goods_scatter_var(Ar,beta,counts,k=1.,lag=1,nominal=False,Ar_se=None):
     return out
 
 
-def antilog(x,var,estimator='unbiased',groups=None):
+def antilog(x,var,estimator='unbiased',groups=None,shared=0.):
     """Estimate exp(x) from an estimate of x with normal error of variance `var`.
 
     Parameters
@@ -2027,6 +2027,13 @@ def antilog(x,var,estimator='unbiased',groups=None):
     groups : list of index level names, optional
         Groups for the 'posterior' prior; defaults to the levels among
         ('t','m') present in the index of x.
+    shared : Series or float
+        For 'posterior' only.  Variance of the part of the error that the
+        observations of a group have in common (for w, the error of the
+        market-period's estimated intercept), which `var` must then leave
+        out.  The prior is centered on the group's own estimates, which
+        carry that error with them, so it cannot be shrunk; it is corrected
+        as in 'unbiased', by the factor exp(-shared/2).
 
     Returns
     -------
@@ -2057,8 +2064,9 @@ def antilog(x,var,estimator='unbiased',groups=None):
     tau2 = (total(xo**2) - xo**2 - n1*mu**2)/(n1-1) - (total(vo) - vo)/n1
     tau2 = tau2.clip(lower=0)
     B = (tau2/(tau2+var)).where(var>0,1.)
+    if isinstance(shared,pd.Series): shared = shared.reindex(x.index)
 
-    return np.exp(mu + B*(x-mu) + B*var/2)
+    return np.exp(mu + B*(x-mu) + B*var/2 - shared/2)
 
 
 def _pair_cov(X,lag):
@@ -3139,8 +3147,9 @@ naive ratio.
             How the variance of w is estimated (see ``w_acov``).
         common : bool
             Include the variance from the estimated intercept, which the
-            households of a market-period share.  Ignored for 'posterior',
-            which conditions on the group mean.
+            households of a market-period share.  For 'posterior' this part
+            is not shrunk (the prior is centered on the market-period's own
+            mean, which carries it) but corrected as in 'unbiased'.
 
         Returns
         -------
@@ -3160,10 +3169,14 @@ naive ratio.
             return np.exp(-self.w + v/2)
 
         w = self.get_w()
-        v = level_var(self._wstage(),None,power=power,cov=cov,
+        W = self._wstage()
+        v = level_var(W,None,power=power,cov=cov,
                       common=(common and estimator!='posterior')).reindex(w.index)
+        shared = 0.
+        if common and estimator=='posterior':
+            shared = level_var(W,None,power=power,cov=cov,common=True).reindex(w.index) - v
 
-        return antilog(-power*w,v,estimator).rename('lambda')
+        return antilog(-power*w,v,estimator,shared=shared).rename('lambda')
 
     def log_sdf(self,k=1.,lag=1,nominal=False):
         """Log of each household's SDF between `lag` periods earlier and now.
@@ -3201,9 +3214,14 @@ naive ratio.
         """
         x = self.log_sdf(k=k,lag=lag,nominal=nominal)
         P = self.sdf_var(k=k,lag=lag,nominal=nominal,cov=cov,persistent=persistent,parts=True)
-        v = P['own'] if estimator=='posterior' else P.sum(axis=1,skipna=False)
+        v = P.sum(axis=1,skipna=False)
+        shared = 0.
+        if estimator=='posterior':
+            # Shrink for the household's own error only; the error of the
+            # intercepts is shared by the market-period (see antilog).
+            v,shared = P['own'],(v - P['own']).reindex(x.index)
 
-        return antilog(x,v.reindex(x.index),estimator).rename('sdf')
+        return antilog(x,v.reindex(x.index),estimator,shared=shared).rename('sdf')
 
     def cross_good_autocov(self,lags=(0,1,2,3)):
         """Autocovariances of w free of good-specific error (see cross_good_autocov)."""
@@ -4523,6 +4541,18 @@ def test_antilog():
     assert rmse(post) < rmse(unb) < rmse(naive)
     # With no error the posterior mean is the antilog.
     assert np.allclose(antilog(x, 0*v, 'posterior'), np.exp(x))
+    # An error shared by the group is corrected as in 'unbiased', and only there.
+    c = pd.Series(np.where(np.arange(n) < n//2, 0.02, 0.05), index=idx)
+    assert np.allclose(antilog(xhat, v, 'posterior', shared=c), post*np.exp(-c/2))
+    assert np.allclose(antilog(xhat, v, 'posterior', shared=0.04), post*np.exp(-0.02))
+    assert np.allclose(antilog(xhat, v, 'unbiased', shared=c), unb)
+    # ... which is what makes the mean right when every estimate of a group
+    # is off by the same draw.
+    shift = pd.Series(np.repeat(rng.normal(0, 1, 400)*0.3, n//400), index=idx)
+    g = pd.MultiIndex.from_arrays([np.arange(n), np.repeat(np.arange(400), n//400), np.repeat('M', n)], names=['i', 't', 'm'])
+    xs, vs_, ts = (pd.Series(z.to_numpy(), index=g) for z in (xhat + shift, v, truth))
+    assert abs(antilog(xs, vs_, 'posterior', shared=0.09).mean()/ts.mean() - 1) < 0.015
+    assert antilog(xs, vs_, 'posterior').mean()/ts.mean() > 1.03
     # A scalar or array variance and an index without (t,m) are accepted.
     flat = pd.Series(xhat.to_numpy())
     assert np.isfinite(antilog(flat, 0.2, 'posterior')).all()
@@ -4721,6 +4751,14 @@ def test_regression_methods():
     assert np.allclose(r.sdf(k=k).dropna(), np.exp(x - v/2).dropna())
     post = r.sdf(k=k, estimator='posterior').dropna()
     assert post.var() < r.sdf(k=k, estimator='naive').dropna().var()
+    # The posterior mean shrinks for the household's own error and corrects,
+    # as 'unbiased' does, for the error its market-period shares.
+    own = antilog(x, P['own'].reindex(x.index), 'posterior')
+    assert np.allclose(post, (own*np.exp(-(v - P['own']).reindex(x.index)/2)).dropna())
+    lv, lo = (level_var(r.e3, r.beta, common=c).reindex(r.w.index) for c in (True, False))
+    assert (lv - lo).mean() > 0            # not cell by cell: own and shared errors covary
+    assert np.allclose(r.predicted_lambda('posterior', common=False).dropna(), antilog(-r.w, lo, 'posterior').dropna())
+    assert np.allclose(r.predicted_lambda('posterior').dropna(), (antilog(-r.w, lo, 'posterior')*np.exp(-(lv - lo)/2)).dropna())
     assert r.sdf(k=k, nominal=True).notna().sum() == v.notna().sum()
 
     assert r.pi_var().index.equals(r.pi.index)
