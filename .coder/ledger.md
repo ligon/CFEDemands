@@ -20,14 +20,14 @@ that suits its use and a sampling variance that is exact for the pipeline given
 since `e70f0ef` is the unbiased estimate and no longer `exp(-w + v/2)` with the
 HC0 variance (that number is `np.exp(-r.w + r.w_se(cov='hc0')**2/2)`), and
 `Regression.w_se()` called with no `cov`, which since `c5700c0` is the per-good
-estimate (`'good'`) and no longer HC0 with a DeprecationWarning. The function
-`w_var` keeps its HC0 default and warning: `'good'` needs `(i,t,m)` on the
-index and raises on a frame without them. `Regression.w`, `pi` and the default
-solver are as they were. The charter, the
+estimate (`'good'`) and no longer HC0 with a DeprecationWarning; the function
+`w_var` follows since `9b641f2`, and raises a ValueError naming `cov='hc2'` for
+residuals without `t` and `m` on their index, which `'good'` needs.
+`Regression.w`, `pi` and the default solver are as they were. The charter, the
 Monte Carlo record and the reviews are in the agent project
 (`CFEDemands_agent`: `charters/2026-12-08-sdf-and-lambda-from-w.org`,
 `scratch/2026-12-08-sdf/`, `handoffs/2026-12-09-status.org`). 93 tests pass at
-`889b57b` (70 at `master` `b482b85`); line numbers in the rows added to §2 are
+`9b641f2` (70 at `master` `b482b85`); line numbers in the rows added to §2 are
 as of `0862bc4`. Checked on Python 3.12 / pandas 3.0.0 /
 NumPy 2.4.1; pandas 3 differences are listed in issue #14.
 
@@ -103,7 +103,7 @@ Do **not** hand-roll R_λ / CV² / share-weighted curvature from primitives.
 - **`w` is real; `pi` carries the price level.** With known prices the wave mean of `k*w` moves one for one with real welfare and minus one for one with the price level, and `pi` moves with the price level. Real log SDF `-k*dw`; nominal `-k*dw - dpi`. An SDF is dated at the later period. `k` is the user's: curvature times whatever scale `beta` carries.
 - **Which antilog.** `'unbiased'` when the result is averaged or is a dependent variable (Euler-equation moments); `'posterior'` when it is a household-level prediction or a regressor. Never `exp(-w)`: it overstates `lambda` by `exp(v/2)` on average (5 to 6% on designs with five goods a cell; 14 to 18% for the SDF at `k=1.2`).
 - **`estimator='posterior'` is no better than its normal prior** (kept by Ethan's decision of 2026-12-09, with the limits documented in `889b57b`). With log `lambda` skewed to the left by 0.7 within market-periods, about what the Taimaka fit shows, predictions in the top tenth run 11% above the truth and the slope of truth on prediction is 0.88; skewed to the right by 1.4 it is worse than the naive antilog. As a regressor beside other covariates its prior should condition on them (`antilog(..., groups=)`). A prior that follows the shape (a normal mixture) was considered and not built (agent project, `scratch/2026-12-09-interface/`).
-- **New variance functions default to `cov='good'`** (per-good covariances pooled over households, with their own persistence). `'hc2'` remains available and undercovers there (0.84 to 0.89 for nominal 0.95). Since `c5700c0` it is the default of `Regression.w_se()` too (Ethan, 2026-12-09); the function `w_var` still defaults to HC0 with a warning. Inverse-variance weights from `'hc0'` or `'hc2'` standard errors are dominated by cells whose residuals happen to be small (an effective 70 to 80 of 5,856 cells on the Taimaka fit, against 5,154 with `'good'`).
+- **New variance functions default to `cov='good'`** (per-good covariances pooled over households, with their own persistence). `'hc2'` remains available and undercovers there (0.84 to 0.89 for nominal 0.95). Since `c5700c0` it is the default of `Regression.w_se()` too, and since `9b641f2` of the function `w_var` (Ethan, 2026-12-09). Inverse-variance weights from `'hc0'` or `'hc2'` standard errors are dominated by cells whose residuals happen to be small (an effective 70 to 80 of 5,856 cells on the Taimaka fit, against 5,154 with `'good'`).
 - Households are the labels `i`; where a label appears in two markets in one period, a household is the pair `(i,m)`.
 - Default branch **`master`**; `gh` Projects-classic GraphQL is broken → use `gh api` REST.
 
