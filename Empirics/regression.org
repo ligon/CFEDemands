@@ -2006,6 +2006,30 @@ def goods_scatter_var(Ar,beta,counts,k=1.,lag=1,nominal=False,Ar_se=None):
     return out
 
 
+def _on_index(z,x,name):
+    """z as a Series on the index of x.
+
+    A scalar or an array is taken as is; a Series indexed like x is
+    reindexed; a Series indexed by some of x's levels (say (t,m)) is
+    matched on those.
+    """
+    if not isinstance(z,pd.Series):
+        return pd.Series(z,index=x.index)
+    if z.index.equals(x.index):
+        return z
+    names = list(z.index.names)
+    if z.index.nlevels<x.index.nlevels and all(n in x.index.names for n in names):
+        if len(names)==1:
+            key = x.index.get_level_values(names[0])
+        else:
+            key = x.index.droplevel([n for n in x.index.names if n not in names]).reorder_levels(names)
+        return pd.Series(z.reindex(key).to_numpy(),index=x.index)
+    out = z.reindex(x.index)
+    if len(out) and z.notna().any() and not out.notna().any():
+        raise ValueError(f"{name} shares no labels with x.")
+    return out
+
+
 def antilog(x,var,estimator='unbiased',groups=None,shared=0.):
     """Estimate exp(x) from an estimate of x with normal error of variance `var`.
 
@@ -2033,7 +2057,10 @@ def antilog(x,var,estimator='unbiased',groups=None,shared=0.):
         market-period's estimated intercept), which `var` must then leave
         out.  The prior is centered on the group's own estimates, which
         carry that error with them, so it cannot be shrunk; it is corrected
-        as in 'unbiased', by the factor exp(-shared/2).
+        as in 'unbiased', by the factor exp(-shared/2).  It may be indexed
+        by the group's levels alone, and it may be negative for an
+        observation when it includes the covariance of the shared error
+        with the observation's own.
 
     Returns
     -------
@@ -2049,7 +2076,7 @@ def antilog(x,var,estimator='unbiased',groups=None,shared=0.):
         raise ValueError(f"Unknown estimator={estimator!r}; expected one of "
                          "'unbiased','posterior','naive','flat'.")
 
-    var = var.reindex(x.index) if isinstance(var,pd.Series) else pd.Series(var,index=x.index)
+    var = _on_index(var,x,'var')
     if groups is None:
         groups = [l for l in ('t','m') if l in x.index.names]
     ok = np.isfinite(x) & np.isfinite(var)
@@ -2064,7 +2091,7 @@ def antilog(x,var,estimator='unbiased',groups=None,shared=0.):
     tau2 = (total(xo**2) - xo**2 - n1*mu**2)/(n1-1) - (total(vo) - vo)/n1
     tau2 = tau2.clip(lower=0)
     B = (tau2/(tau2+var)).where(var>0,1.)
-    if isinstance(shared,pd.Series): shared = shared.reindex(x.index)
+    shared = _on_index(shared,x,'shared')
 
     return np.exp(mu + B*(x-mu) + B*var/2 - shared/2)
 
@@ -2369,7 +2396,14 @@ def missing_correction(y,d,K=None,min_obs=None):
 def validate(y,pi,Ar,d,w,beta,gamma,GramSchmidt=False,gamma_d=None):
     """Regress y, good by good, on the fitted components Ar, pi, gamma'd and beta*w.
 
-    Returns the coefficients (goods by component) and the regressors.
+    Returns the coefficients (goods by component) and the regressors.  y
+    is long, indexed (i,t,m,j).
+
+    A coefficient the regression does not identify is NaN, with a warning.
+    Within a good Ar, pi and a constant gamma'd each take one value per
+    market-period, so with fewer than three market-periods the
+    coefficients on Ar and pi are not identified, nor, where goods are
+    missing, is that on a constant gamma'd.
 
     gamma_d : Series (i,t,m,j), optional
         The fitted values of the characteristics.  Pass them when gamma
@@ -2383,9 +2417,17 @@ def validate(y,pi,Ar,d,w,beta,gamma,GramSchmidt=False,gamma_d=None):
 
         y,x = drop_missing([y,x])
 
-        b = np.linalg.lstsq(x,y,rcond=None)[0]
+        b = np.linalg.lstsq(x,y,rcond=None)[0].squeeze()
 
-        return pd.Series(b.squeeze(),index=x.columns)
+        # A coefficient is identified only if its column is not a
+        # combination of the others; for one that is, least squares
+        # returns an arbitrary (minimum-norm) value.
+        rank = np.linalg.matrix_rank(x)
+        if rank<x.shape[1]:
+            b = np.array([bk if np.linalg.matrix_rank(x.drop(k,axis=1))<rank else np.nan
+                          for k,bk in zip(x.columns,b)])
+
+        return pd.Series(b,index=x.columns)
 
     X = pd.merge(Ar.reset_index('j'),pi,on=['t','m']).reset_index().set_index(['t','m','j'])
 
@@ -2417,7 +2459,7 @@ def validate(y,pi,Ar,d,w,beta,gamma,GramSchmidt=False,gamma_d=None):
 
     X = X.reset_index().set_index(['i','t','m','j'])
 
-    w.name='w'
+    w = w.rename('w')
 
     bw = outer(w,beta).stack()
     bw.name = 'bw'
@@ -2434,6 +2476,10 @@ def validate(y,pi,Ar,d,w,beta,gamma,GramSchmidt=False,gamma_d=None):
     X.columns.name = 'l'
 
     B = X.groupby('j').apply(lambda x: ols(x))
+
+    if B.isna().any().any():
+        warnings.warn("validate: the regression does not identify %d of its coefficients "
+                      "(fewer than three market-periods?); they are NaN." % int(B.isna().sum().sum()))
 
     return B,X
 
@@ -2990,14 +3036,20 @@ class Regression:
 ** Other methods
 *** Validation
 #+begin_src python
-    def validate(self,rectify=False,GramSchmidt=False,verbose=False):
+    def validate(self,rectify=False,GramSchmidt=False,verbose=None):
         """Regress y, good by good, on the four fitted components.
 
         Returns a DataFrame of coefficients, goods by component (``Ar``,
         ``pi``, ``gamma_d`` and ``bw``, the last being beta*w).  A
         coefficient of one says the residual is orthogonal to that
-        component within the good; with every good observed and a constant
-        as the only characteristic all of them are one.
+        component within the good.  With every good observed, a constant
+        as the only characteristic and at least three market-periods, all
+        of them are one.  With fewer market-periods the coefficients on
+        ``Ar`` and ``pi`` (and, where goods are missing, on a constant
+        ``gamma_d``) are not identified and are NaN.  The coefficient on
+        ``gamma_d`` multiplies a level (each good's mean log expenditure is
+        part of it), so where it is not one its size depends on the units
+        of expenditure.
         """
         B,X = validate(self.y,
                        self.get_pi(verbose=verbose),
@@ -3034,6 +3086,7 @@ class Regression:
 import warnings
 import numpy as np
 import pandas as pd
+import pytest
 from cfe import dgp
 import cfe.regression as rgsn
 from cfe.regression import Mpi, estimate_w, estimate_pi
@@ -3055,6 +3108,7 @@ def _fit(seed=0, N=150, T=3, J=6, p_obs=0.7):
 def test_validate_reports_coefficients():
     r = _fit()
     keep = {a: getattr(r, a).copy() for a in ('beta', 'gamma', 'gamma_d', 'w', 'Ar', 'pi', 'e3')}
+    wname = r.w.name
     B = r.validate()
     assert list(B.index) == list(r.beta.index)
     assert set(B.columns) == {'Ar', 'pi', 'gamma_d', 'bw'}
@@ -3063,6 +3117,7 @@ def test_validate_reports_coefficients():
     # It reports; nothing is changed.
     for a, x in keep.items():
         assert getattr(r, a).equals(x), a
+    assert r.w.name == wname
     # Called on a fresh object it computes what it needs.
     r1 = rgsn.Regression(y=r.y, d=r.d, w_solver='closed_form')
     with warnings.catch_warnings():
@@ -3073,31 +3128,52 @@ def test_validate_reports_coefficients():
     assert np.allclose(_fit(p_obs=1.).validate(), 1., atol=1e-8)
 
 
-def test_validate_uses_the_fitted_characteristics():
-    # One market-period and every good observed: the fit is then least
-    # squares good by good, so the validation regression must reproduce it.
-    rng = np.random.default_rng(3)
-    J = 6
+def _fit_x(seed=3, N=200, T=3, J=6):
+    """Every good observed; a characteristic with a mean far from zero, centered within periods."""
+    rng = np.random.default_rng(seed)
     beta = np.linspace(0.4, 1.3, J)
-    w = dgp.welfare_panel(200, 1, rng=rng)
-    y, d, truth = dgp.frisch_panel(beta, w, sd_e=0.4, rng=rng)
-    x = pd.Series(3. + rng.normal(0, 1, len(d)), index=d.index)     # mean far from zero
+    w = dgp.welfare_panel(N, T, wbar=rng.normal(0, 0.2, T), rng=rng)
+    y, d, truth = dgp.frisch_panel(beta, w, pi=rng.normal(0, 0.2, T), A=rng.normal(0, 0.1, (T, J)),
+                                   sd_e=0.4, rng=rng)
+    z = pd.Series(rng.normal(0, 1, len(d)), index=d.index)
+    x = 3. + z - z.groupby('t').transform('mean')
     y = y + np.linspace(-0.3, 0.3, J)[pd.factorize(y.index.get_level_values('j'), sort=True)[0]] \
         * x.reindex(y.index.droplevel('j')).to_numpy()
     with warnings.catch_warnings():
         warnings.simplefilter('ignore')
         r = rgsn.Regression(y=y, d=d.assign(x=x), w_solver='closed_form')
-        yhat = r.get_predicted_log_expenditures(fill_missing=False)
-        r.validate()                                                 # runs with characteristics
-        fitted = {}
-        for name, gd in (('fitted', r.gamma_d), ('raw', None)):
-            B, X = rgsn.validate(r.y, r.pi, r.Ar, r.d, r.w, r.beta, r.gamma, gamma_d=gd)
-            cols = ['Ar', 'pi', 'gamma_d', 'bw']
-            b = B.reindex(X.index.get_level_values('j'))[cols].to_numpy()
-            fitted[name] = pd.Series((X[cols].to_numpy()*b).sum(axis=1), index=X.index)
-    gap = lambda f: np.abs(f - yhat.reindex(f.index)).max()
-    assert gap(fitted['fitted']) < 1e-8
-    assert gap(fitted['raw']) > 1e-3          # d@gamma from the raw d is not what was fitted
+        r.get_pi()
+    return r
+
+
+def test_validate_uses_the_fitted_characteristics():
+    # With every good observed and the characteristic centered within
+    # periods the fit is least squares good by good: every coefficient is
+    # one, provided the regression is given the gamma'd that was fitted.
+    r = _fit_x()
+    B = r.validate()
+    Bfit = rgsn.validate(r.y, r.pi, r.Ar, r.d, r.w, r.beta, r.gamma, gamma_d=r.gamma_d)[0]
+    Braw = rgsn.validate(r.y, r.pi, r.Ar, r.d, r.w, r.beta, r.gamma)[0]
+    assert np.allclose(B, 1., atol=1e-8)
+    assert np.allclose(B, Bfit)                     # the method passes the fitted gamma'd
+    assert np.abs(Braw - 1).max().max() > 1e-2      # d@gamma from the raw d is not what was fitted
+
+
+def test_validate_reports_what_is_not_identified():
+    # Within a good, Ar, pi and a constant gamma'd take one value per
+    # market-period.  With two periods and every good observed, Ar and pi
+    # are proportional (each has mean zero over periods), so their
+    # coefficients are not identified; the other two are, and are one.
+    r = _fit(T=2, p_obs=1.)
+    with pytest.warns(UserWarning, match='does not identify'):
+        B = r.validate()
+    assert B[['Ar', 'pi']].isna().all().all()
+    assert np.allclose(B[['gamma_d', 'bw']], 1., atol=1e-8)
+    # With goods missing the three span two dimensions, and none of their
+    # coefficients is identified.
+    with pytest.warns(UserWarning, match='does not identify'):
+        B = _fit(T=2).validate()
+    assert B[['Ar', 'pi', 'gamma_d']].isna().all().all() and B['bw'].notna().all()
 #+end_src
 
 *** Measures of Fit
@@ -3244,7 +3320,10 @@ naive ratio.
             Include the variance from the estimated intercept, which the
             households of a market-period share.  For 'posterior' this part
             is not shrunk (the prior is centered on the market-period's own
-            mean, which carries it) but corrected as in 'unbiased'.
+            mean, which carries it) but corrected as in 'unbiased'.  Where
+            a market-period's intercept is not identified the result is
+            then NaN; common=False gives the value shrunk for the
+            household's own error alone.
 
         Returns
         -------
@@ -4642,12 +4721,23 @@ def test_antilog():
     assert np.allclose(antilog(xhat, v, 'posterior', shared=0.04), post*np.exp(-0.02))
     assert np.allclose(antilog(xhat, v, 'unbiased', shared=c), unb)
     # ... which is what makes the mean right when every estimate of a group
-    # is off by the same draw.
-    shift = pd.Series(np.repeat(rng.normal(0, 1, 400)*0.3, n//400), index=idx)
-    g = pd.MultiIndex.from_arrays([np.arange(n), np.repeat(np.arange(400), n//400), np.repeat('M', n)], names=['i', 't', 'm'])
-    xs, vs_, ts = (pd.Series(z.to_numpy(), index=g) for z in (xhat + shift, v, truth))
-    assert abs(antilog(xs, vs_, 'posterior', shared=0.09).mean()/ts.mean() - 1) < 0.015
-    assert antilog(xs, vs_, 'posterior').mean()/ts.mean() > 1.03
+    # is off by the same draw.  (2000 groups: over a dozen other seeds the
+    # ratio of means ran 0.985 to 1.010 corrected, 1.030 to 1.056 not.)
+    G, m = 2000, 50
+    gi = pd.MultiIndex.from_arrays([np.arange(G*m), np.repeat(np.arange(G), m), np.repeat('M', G*m)],
+                                   names=['i', 't', 'm'])
+    tg = pd.Series(rng.normal(0, np.sqrt(0.3), G*m), index=gi)
+    vg = pd.Series(rng.choice([0.05, 0.15, 0.4], G*m), index=gi)
+    xg = tg + rng.normal(0, 1, G*m)*np.sqrt(vg) + np.repeat(rng.normal(0, 0.3, G), m)
+    ratio = lambda est: est.mean()/np.exp(tg).mean()
+    assert abs(ratio(antilog(xg, vg, 'posterior', shared=0.09)) - 1) < 0.025
+    assert ratio(antilog(xg, vg, 'posterior')) > 1.02
+    # A shared variance indexed by group is matched on the group's levels;
+    # one that shares no label with the estimates is refused.
+    cg = pd.Series(0.09, index=pd.MultiIndex.from_product([np.arange(G), ['M']], names=['t', 'm']))
+    assert np.allclose(antilog(xg, vg, 'posterior', shared=cg), antilog(xg, vg, 'posterior', shared=0.09))
+    with pytest.raises(ValueError, match='shares no labels'):
+        antilog(xg, vg, 'posterior', shared=pd.Series(0.09, index=gi.set_levels(gi.levels[0] + G*m, level='i')))
     # A scalar or array variance and an index without (t,m) are accepted.
     flat = pd.Series(xhat.to_numpy())
     assert np.isfinite(antilog(flat, 0.2, 'posterior')).all()
