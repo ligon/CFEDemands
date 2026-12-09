@@ -748,13 +748,13 @@ heteroskedasticity-robust.
 
 How the per-good error variance $\sigma_{cj}^2$ is estimated is governed by
 the =cov= argument:
-- =hc0= :: White single residual, $\hat\sigma_{cj}^2=e_{cj}^2$.  No leverage correction; biased low at finite $J$.  The function =w_var= selects it when =cov= is left unset, with a =DeprecationWarning=, for continuity with existing downstream users; the method =Regression.w_se= does not (see =good=).
+- =hc0= :: White single residual, $\hat\sigma_{cj}^2=e_{cj}^2$.  No leverage correction; biased low at finite $J$.  It was the default of =w_var= and of =Regression.w_se= until December 2026, behind a =DeprecationWarning=.
 - =hc1= :: HC0 scaled by $|O_c|/(|O_c|-1)$.
 - =hc2= :: $e_{cj}^2/(1-h_{cj})$ --- exactly unbiased under homoskedasticity, still robust.  It rests on each cell's own residuals, and with few goods in a cell those are few (see =good=).
 - =hc3= :: $e_{cj}^2/(1-h_{cj})^2$; jackknife-style, conservative.
 - =homoskedastic= :: a single pooled $\hat\sigma^2=\sum e_{cj}^2/\sum_c(|O_c|-1)$ (proper degrees of freedom), reducing the formula to $\hat\sigma^2/\sum_{j\in O_c}\beta_j^2$.
 - =pooled= :: $\hat\sigma_{cj}^2=\Var_i(e)$ within $(t,m,j)$ --- robust to heteroskedasticity across goods and markets, pooled across households so the per-cell estimate is stable (good for inverse-variance weighting downstream).  Not leverage-corrected, so it shares HC0's mild finite-$J$ downward bias.
-- =good= :: one $\sigma_j^2$ per good, pooled across households and periods and solved from the residuals with the projection allowed for exactly (see the section on the variance of a change in $\hat w$).  Unbiased when variances differ across goods but not across households, and stable where =hc2= is not: with the handful of goods a cell typically observes, intervals built on =hc2= cover well under their nominal rate.  It is the default of =Regression.w_se= and of everything built on the w-stage below (=pi_var=, =sdf_var= and the rest); it needs $(i,t,m)$ on the index of the residuals.
+- =good= :: one $\sigma_j^2$ per good, pooled across households and periods and solved from the residuals with the projection allowed for exactly (see the section on the variance of a change in $\hat w$).  Unbiased when variances differ across goods but not across households, and stable where =hc2= is not: with the handful of goods a cell typically observes, intervals built on =hc2= cover well under their nominal rate.  It is the default of =w_var=, of =Regression.w_se= and of everything built on the w-stage below (=pi_var=, =sdf_var= and the rest).  It needs the levels $t$ and $m$ on the index of the residuals, and =w_var= says so where they are missing.
 
 All options share the same scale and missing-data handling; they differ
 only in how $\hat\sigma_{cj}^2$ is estimated and corrected.
@@ -762,7 +762,7 @@ only in how $\hat\sigma_{cj}^2$ is estimated and corrected.
 #+begin_src python
 import warnings
 
-def w_var(e,beta,cov=None,min_goods=2):
+def w_var(e,beta,cov='good',min_goods=2):
     """Sampling variance of the estimated welfare weights w_hat_c.
 
     For each cell c=(i,t,m), w_hat_c = (beta'X_c)/(beta'beta) is the
@@ -788,14 +788,12 @@ def w_var(e,beta,cov=None,min_goods=2):
         ``(i,t,m,j)`` or a wide DataFrame ``(i,t,m) x j``.
     beta : Series
         Frisch elasticities, indexed by good ``j``.
-    cov : {'hc0','hc1','hc2','hc3','homoskedastic','pooled','good'}, optional
-        Estimator for the per-good error variance sigma_cj^2.  Leaving it
-        unset selects 'hc0' and raises a DeprecationWarning, because that
-        default is biased low; pass cov explicitly to silence the warning.
-        ``Regression.w_se`` uses 'good', which needs (i,t,m) on the index
-        of the residuals.
+    cov : {'good','hc0','hc1','hc2','hc3','homoskedastic','pooled'}
+        Estimator for the per-good error variance sigma_cj^2.  The default
+        is 'good' (None means the same).  Until December 2026 it was 'hc0',
+        behind a DeprecationWarning.
 
-        - 'hc0' (legacy default) : White single residual, sigma_cj^2 = e_cj^2
+        - 'hc0'           : White single residual, sigma_cj^2 = e_cj^2
                             (no leverage correction; biased low at finite J).
         - 'hc1'           : HC0 times |O_c|/(|O_c|-1).
         - 'hc2'           : e_cj^2/(1-h_cj); unbiased under homoskedasticity,
@@ -809,11 +807,12 @@ def w_var(e,beta,cov=None,min_goods=2):
                             and periods and corrected exactly for the
                             projection (see ``w_acov``).  Stable and
                             unbiased when variances differ across goods but
-                            not across households.
+                            not across households.  The default.
 
-        The 'homoskedastic' and 'pooled' options require residuals from
-        which (t,m,j) groups can be formed (a Series, or a wide frame with
-        t,m on the row index).
+        The 'good', 'homoskedastic' and 'pooled' options require residuals
+        from which (t,m,j) groups can be formed (a Series, or a wide frame
+        with t,m on the row index); 'good' raises a ValueError otherwise.
+        The 'hc' options use each cell's own residuals and do not.
 
     Returns
     -------
@@ -821,15 +820,7 @@ def w_var(e,beta,cov=None,min_goods=2):
         Estimated variance of ``w_hat_c`` for each cell ``c=(i,t,m)``, on
         the same scale as the estimated ``w``.
     """
-    if cov is None:
-        warnings.warn(
-            "w_var default cov='hc0' is biased low at finite J (coverage ~0.78 "
-            "with complete data, worse under missing goods).  Pass cov "
-            "explicitly to silence this warning: 'good' (what Regression.w_se "
-            "uses; it needs (i,t,m) on the index), 'hc2' (each cell's own "
-            "residuals) or 'hc0' (legacy behavior).",
-            DeprecationWarning, stacklevel=2)
-        cov = 'hc0'
+    if cov is None: cov = 'good'
 
     if cov not in ('hc0','hc1','hc2','hc3','homoskedastic','pooled','good'):
         raise ValueError(f"Unknown cov={cov!r}; expected one of "
@@ -845,6 +836,12 @@ def w_var(e,beta,cov=None,min_goods=2):
     E = e.unstack('j') if e.ndim==1 else e
 
     if cov=='good':
+        missing = [l for l in ('t','m') if l not in E.index.names]
+        if missing:
+            raise ValueError("w_var(cov='good'), the default, pools each good's error variance "
+                             "over households and needs the levels 't' and 'm' on the index of "
+                             f"the residuals (missing: {missing}).  Pass cov='hc2' to use each "
+                             "cell's own residuals instead.")
         return w_acov(E,beta,lag=0,cov='good').rename(None)
 
     beta = pd.Series(beta).reindex(E.columns)
@@ -4333,17 +4330,27 @@ def test_bad_cov_raises():
         w_var(e, beta, cov='nonsense')
 
 
-def test_default_warns_explicit_silent():
-    beta = pd.Series([1.,2.,3.], index=pd.Index([0,1,2],name='j'))
-    e = _cells([[0.1,-0.2,0.05]])
-    with pytest.warns(DeprecationWarning):
-        v_default = w_var(e, beta)
-    assert np.allclose(v_default.values, w_var(e, beta, cov='hc0').values)
+def test_default_is_the_per_good_variance():
+    e, beta = _messy_w_model()
     import warnings as _w
     with _w.catch_warnings():
         _w.simplefilter('error')
+        v_default = w_var(e, beta)
         w_var(e, beta, cov='hc0')
         w_var(e, beta, cov='hc2')
+    assert np.allclose(v_default.values, w_var(e, beta, cov='good').values, equal_nan=True)
+    assert np.allclose(v_default.values, w_var(e, beta, cov=None).values, equal_nan=True)
+    assert v_default.mean() > 1.2*w_var(e, beta, cov='hc0').mean()      # hc0 is biased low
+    # A single cell still gets an answer.
+    one = w_var(_cells([[0.1,-0.2,0.05]]), pd.Series([1.,2.,3.], index=pd.Index([0,1,2],name='j')))
+    assert np.isfinite(one).all()
+    # 'good' needs t and m on the index and says so; the estimators built
+    # on each cell's own residuals do not need them.
+    E = e.unstack('j')
+    E.index = E.index.droplevel(['t','m'])
+    with pytest.raises(ValueError, match="'t' and 'm'"):
+        w_var(E, beta)
+    assert np.allclose(w_var(E, beta, cov='hc2').values, w_var(e, beta, cov='hc2').values, equal_nan=True)
 
 
 def test_coverage_hc2_unbiased_hc0_low():
@@ -4479,7 +4486,7 @@ if __name__=='__main__':
     test_missing_data_uses_observed_set()
     test_fewer_than_two_goods_is_nan()
     test_bad_cov_raises()
-    test_default_warns_explicit_silent()
+    test_default_is_the_per_good_variance()
     test_coverage_hc2_unbiased_hc0_low()
     test_w_cov_matches_partitioned_inverse()
     test_w_cov_diag_exceeds_homoskedastic_marginal()
