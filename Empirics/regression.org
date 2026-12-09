@@ -2581,7 +2581,10 @@ class Regression:
         attrs['K'] = K
         attrs['bootstrap_tol'] = bootstrap_tol
         attrs['compute_se'] = compute_se
-        attrs['rectify'] = rectify
+        if rectify:
+            warnings.warn("The rectify argument is no longer used: rectification has "
+                          "been removed (see Regression.validate).",
+                          DeprecationWarning, stacklevel=2)
         attrs['verbose'] = verbose
         attrs['min_obs'] = min_obs
         attrs['min_prop_items'] = min_prop_items
@@ -3048,9 +3051,22 @@ class Regression:
         ``Ar`` and ``pi`` (and, where goods are missing, on a constant
         ``gamma_d``) are not identified and are NaN.  The coefficient on
         ``gamma_d`` multiplies a level (each good's mean log expenditure is
-        part of it), so where it is not one its size depends on the units
-        of expenditure.
+        component within the good; with every good observed and a constant
+        as the only characteristic all of them are one.  With goods missing
+        the coefficient on ``bw`` departs from one through sampling error,
+        through error variances that differ across goods, and through
+        period-good effects, which the w-stage does not allow for.
+
+        Nothing is changed.  ``rectify=True`` used to rescale beta, A(r), pi
+        and gamma by these coefficients; it has been removed.  The
+        rescaling changed the fit, left w and the residuals as they were,
+        and, where error variances differ across goods, moved beta toward
+        the goods with noisy expenditures.
         """
+        if rectify:
+            raise ValueError("validate(rectify=True) has been removed: the coefficients "
+                             "are a diagnostic, and rescaling the estimates by them "
+                             "does not improve them.  Call validate() and read them.")
         B,X = validate(self.y,
                        self.get_pi(verbose=verbose),
                        self.get_Ar(verbose=verbose),
@@ -3061,24 +3077,6 @@ class Regression:
                        GramSchmidt=GramSchmidt,
                        gamma_d=self.get_gamma_d(verbose=verbose))
 
-        # Re-orthogonalize
-        if rectify:
-            self.yhat = None
-            self.beta = self.beta*B['bw']
-            if self.beta_se is not None:
-                self.beta_se = self.beta_se*B['bw']
-            self.Ar = self.Ar*B['Ar']
-            self.Ar_se = self.Ar_se*B['Ar']
-            self.pi = self.pi*(B['pi']@self.y.groupby('j').count()/self.y.shape[0])
-            self.pi_se = self.pi_se*np.abs(B['pi']@self.y.groupby('j').count()/self.y.shape[0])
-            try:
-                self.gamma = (self.gamma.stack()*B['gamma_d']).unstack('k')
-                if self.gamma_se is not None:
-                    self.gamma_se = (self.gamma_se.stack()*np.abs(B['gamma_d'])).unstack('k')
-            except AttributeError:
-                self.gamma = self.gamma*B['gamma_d']
-                if self.gamma_se is not None:
-                    self.gamma_se = self.gamma_se*np.abs(B['gamma_d'])
         return B
 #+end_src
 **** Test
@@ -3174,6 +3172,15 @@ def test_validate_reports_what_is_not_identified():
     with pytest.warns(UserWarning, match='does not identify'):
         B = _fit(T=2).validate()
     assert B[['Ar', 'pi', 'gamma_d']].isna().all().all() and B['bw'].notna().all()
+
+
+def test_rectify_is_gone():
+    r = _fit()
+    with pytest.raises(ValueError, match='removed'):
+        r.validate(rectify=True)
+    assert 'rectify' not in r.attrs
+    with pytest.warns(DeprecationWarning, match='rectify'):
+        rgsn.Regression(y=r.y, d=r.d, rectify=True)
 #+end_src
 
 *** Measures of Fit
