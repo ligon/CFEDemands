@@ -1222,7 +1222,7 @@ on the use.
   few hundred, to bias the mean of the predictions upward and to take the
   slope of truth on prediction a percent or two below one.
 - =flat= :: $e^{\hat x+v/2}$, the posterior mean under a flat prior; this
-  is what =predicted_lambda= has returned until now.
+  is what =predicted_lambda= returned until December 2026.
 - =naive= :: $e^{\hat x}$, median-unbiased.
 
 *** A placebo from splitting the goods
@@ -3334,10 +3334,11 @@ The estimate of $w$ is unbiased for $-\log\lambda$, but
 $e^{-\hat w}$ is not unbiased for $\lambda$: with a normal error of
 variance $v$, $\E e^{-\hat w}=\lambda e^{v/2}$.  =predicted_lambda=
 returns $\lambda^{\text{power}}$ under the estimator asked for (see
-=antilog=).  Called with no estimator it returns what it always has,
-$e^{-\hat w+v/2}$ with the HC0 variance, which is the posterior mean
-under a flat prior and is biased /upward/ by a factor $e^{v}$ as an
-estimator of $\lambda$; that default is deprecated.
+=antilog=), the unbiased one unless another is named.  Until December
+2026 it returned $e^{-\hat w+v/2}$ with the HC0 variance, which is the
+posterior mean under a flat prior and is biased /upward/ by a factor
+$e^{v}$ as an estimator of $\lambda$.  That value is
+=np.exp(-r.w + r.w_se(cov='hc0')**2/2)=.
 
 Given $\lambda$, the unbiased estimator $\tilde\lambda=e^{-\hat w-v/2}$
 has variance $\lambda^2(e^{v}-1)$, of which $\tilde\lambda^2(1-e^{-v})$
@@ -3366,18 +3367,20 @@ naive ratio.
         """
         return pi_var(self._wstage(),None,cov=cov,centered=centered,persistent=persistent)
 
-    def predicted_lambda(self,estimator=None,power=1.,cov='good',common=True):
+    def predicted_lambda(self,estimator='unbiased',power=1.,cov='good',common=True):
         """Estimate lambda**power = exp(-power*w) for each household.
+
+        Until December 2026 this returned exp(-w + v/2) with the HC0
+        variance, which overstates lambda on average, by about a tenth in
+        the designs tried.  That value is
+        ``np.exp(-r.w + r.w_se(cov='hc0')**2/2)``.
 
         Parameters
         ----------
-        estimator : {'unbiased','posterior','naive','flat'}, optional
-            See ``antilog``.  'unbiased' is right when lambda is averaged or
-            used as a dependent variable; 'posterior' when it is a
-            household-level prediction or a regressor.  Leaving it unset
-            returns the legacy value exp(-w + v/2) with the HC0 variance,
-            which overstates lambda on average, and raises a
-            DeprecationWarning.
+        estimator : {'unbiased','posterior','naive','flat'}
+            See ``antilog``.  'unbiased' (the default) is right when
+            lambda is averaged or used as a dependent variable; 'posterior'
+            when it is a household-level prediction or a regressor.
         power : float
             Power of lambda; -1 gives its reciprocal.
         cov : {'good','hc2'}
@@ -3395,19 +3398,6 @@ naive ratio.
         -------
         Series indexed (i,t,m).
         """
-        if estimator is None:
-            if power!=1.:
-                raise ValueError("Pass an estimator to use power != 1.")
-            warnings.warn(
-                "predicted_lambda with no estimator returns exp(-w + v/2) with the "
-                "HC0 variance, which overstates lambda on average.  Pass "
-                "estimator='unbiased' (or 'posterior' for household-level "
-                "prediction); estimator='flat' with cov='hc2' is the nearest "
-                "equivalent of the old behavior.",
-                DeprecationWarning, stacklevel=2)
-            v = self.w_se(cov='hc0')**2
-            return np.exp(-self.w + v/2)
-
         w = self.get_w()
         W = self._wstage()
         v = level_var(W,None,power=power,cov=cov,
@@ -5092,17 +5082,21 @@ def test_regression_methods():
     C = r.cross_good_autocov(lags=(0, 1))
     assert C.loc[0, 'w'] > C.loc[1, 'w'] > 0
 
-    # predicted_lambda: the old value survives behind a warning.
-    with pytest.warns(DeprecationWarning):
-        old = r.predicted_lambda()
-    assert np.allclose(old.dropna(), np.exp(-r.w + w_var(r.e3, r.beta, cov='hc0')/2).dropna())
-    with pytest.raises(ValueError):
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')
-            r.predicted_lambda(power=2.)
+    # predicted_lambda: unbiased unless another estimator is named, and
+    # with no warning.  What it returned before, exp(-w + v/2) with the HC0
+    # variance, lies above the naive antilog, and the unbiased one below.
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        bare = r.predicted_lambda()
+        sq = r.predicted_lambda(power=2.)
     lam = r.predicted_lambda('unbiased')
     inv = r.predicted_lambda('unbiased', power=-1)
     vl = level_var(r.e3, r.beta)
+    assert bare.equals(lam) and lam.name == 'lambda'
+    assert np.allclose(sq.dropna(), np.exp(-2*r.w - level_var(r.e3, r.beta, power=2.)/2).dropna())
+    old = np.exp(-r.w + r.w_se(cov='hc0')**2/2)
+    assert np.allclose(old.dropna(), np.exp(-r.w + w_var(r.e3, r.beta, cov='hc0')/2).dropna())
+    assert (bare.dropna() < np.exp(-r.w)[bare.notna()]).all() and (old.dropna() > np.exp(-r.w)[old.notna()]).all()
     assert np.allclose(lam.dropna(), np.exp(-r.w - vl/2).dropna())
     assert np.allclose(inv.dropna(), np.exp(r.w - vl/2).dropna())
     assert (lam.dropna() < np.exp(-r.w)[lam.notna()]).all()
