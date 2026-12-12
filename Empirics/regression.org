@@ -1283,13 +1283,21 @@ correlated with $w$ is not separately identified; it shifts the
 loadings.  The estimates are attenuated when goods are more often
 observed for households with high $w$.
 #+name: code:sdf
-#+begin_src python
-def _lag_rows(index,lag=1):
-    """Position of each household's row `lag` periods earlier, or -1.
+#+begin_src python :tangle ../cfe/sdf.py
+"""Household marginal utility ratios from a fitted CFE demand system."""
+from dataclasses import dataclass
+from functools import cached_property
+import warnings
 
-    Periods are ranked over all those present in `index`, so `lag` counts
-    periods of the panel, not units of `t`.  A household is a label `i`,
-    followed across markets.  If some label appears in two markets in one
+import numpy as np
+import pandas as pd
+from scipy import sparse
+
+
+def _panel_codes(index):
+    """Household and ranked wave of each row, shared by FWL and lag matching.
+
+    Follow a household i across markets.  If a label appears in two markets in one
     period (labels reused from market to market), a household is taken to
     be a pair (i,m) instead.
     """
@@ -1299,11 +1307,21 @@ def _lag_rows(index,lag=1):
     hh = pd.factorize(i)[0]
     if pd.MultiIndex.from_arrays([hh,pos]).has_duplicates and 'm' in index.names:
         hh = pd.MultiIndex.from_arrays([i,index.get_level_values('m')]).factorize()[0]
+    return hh,pos
+
+
+def _lag_rows(index,lag=1):
+    """Row of this household lag panel waves earlier, or -1 if absent."""
+    hh,pos = _panel_codes(index)
     key = pd.MultiIndex.from_arrays([hh,pos])
     if key.has_duplicates:
         raise ValueError("A household appears more than once in a market-period.")
     return key.get_indexer(pd.MultiIndex.from_arrays([hh,pos-lag]))
+#+end_src
 
+#+begin_src python
+# Keep the original imports and Regression methods available (ledger, section 5).
+from .sdf import _lag_rows, log_sdf, sdf_var, sdf_mean_var, antilog, _ratio
 
 class _WStage:
     """Arrays describing the w-stage regression, one row per cell c=(i,t,m).
@@ -1661,6 +1679,13 @@ def level_var(e,beta,power=1.,cov='good',common=True):
         v[allc] += (U[:,0]**2*vpi[tm] - 2*U[:,0]*v22[:,0]*W.form(W.a,W.m,allc,allc,0,cov)
                     + W.centering_var(K,covB))
     return pd.Series(power**2*v,index=W.index,name='level_var')
+#+end_src
+
+#+begin_src python :tangle ../cfe/sdf.py
+def _as_stage(e,beta):
+    # Regression also imports the public SDF functions.
+    from .regression import _WStage
+    return e if isinstance(e,_WStage) else _WStage(e,beta)
 
 
 def log_sdf(w,k=1.,lag=1,pi=None):
@@ -1754,7 +1779,7 @@ def sdf_var(e,beta,k=1.,lag=1,nominal=False,cov='good',persistent=True,parts=Fal
     Series (or DataFrame) indexed (i,t,m); NaN where there is no earlier
     cell, or either cell has fewer than two goods.
     """
-    W = e if isinstance(e,_WStage) else _WStage(e,beta)
+    W = _as_stage(e,beta)
     rows,p = W.pairs(lag)
     allc,_ = W.pairs(0)
 
@@ -1821,7 +1846,7 @@ def sdf_mean_var(e,beta,k=1.,lag=1,nominal=False,cov='good',persistent=True):
     Series indexed (t,m), sorted; NaN for market-periods with no such
     households, or where an intercept involved is not identified.
     """
-    W = e if isinstance(e,_WStage) else _WStage(e,beta)
+    W = _as_stage(e,beta)
     rows,p = W.pairs(lag)
     f = k*W.U - (1. if nominal else 0.)
     lags = range(1,W.periods) if persistent else ()
@@ -1842,8 +1867,9 @@ def sdf_mean_var(e,beta,k=1.,lag=1,nominal=False,cov='good',persistent=True):
         out[g] = W.linear_var(C,cov,lags,centered=True)
 
     return pd.Series(out,index=W.markets,name='sdf_mean_var')
+#+end_src
 
-
+#+begin_src python
 def split_goods_check(e,beta,k=1.,lag=0,splits=100,seed=0,outlier=4.):
     """Placebo test of the variance of w_hat and of the antilog correction, on the data themselves.
 
@@ -2054,8 +2080,9 @@ def goods_scatter_var(Ar,beta,counts,k=1.,lag=1,nominal=False,Ar_se=None):
         v = ((xA.loc[(t,m)] - xA.loc[s])**2).sum() - (noise.loc[(t,m)] + noise.loc[s]).sum()
         out[(t,m)] = max(v,0.)*J/(J-2)
     return out
+#+end_src
 
-
+#+begin_src python :tangle ../cfe/sdf.py
 def _on_index(z,x,name):
     """z as a Series on the index of x.
 
@@ -2168,8 +2195,9 @@ def antilog(x,var,estimator='unbiased',groups=None,shared=0.):
     shared = _on_index(shared,x,'shared')
 
     return np.exp(mu + B*(x-mu) + B*var/2 - shared/2)
+#+end_src
 
-
+#+begin_src python
 def _pair_cov(X,lag):
     """Covariance of x_j at t with x_k `lag` periods earlier, pooled over t.
 
@@ -3464,8 +3492,8 @@ naive ratio.
         """Log of each household's SDF between `lag` periods earlier and now.
 
         ``-k*(w_t - w_s)``; with ``nominal=True`` the change in the price
-        index pi is subtracted, which is the SDF that prices a return
-        measured in money.  ``k`` maps the estimated w into the units of the
+        index pi is subtracted.  This assumes pi is the appropriate
+        deflator.  ``k`` maps the estimated w into the units of the
         true one (beta is identified only up to scale) and is for the user
         to supply.
         """
@@ -3485,10 +3513,11 @@ naive ratio.
         """Each household's stochastic discount factor between `lag` periods earlier and now.
 
         The antilog of ``log_sdf``, corrected according to ``estimator``
-        (see ``antilog``) with the variance from ``sdf_var``.  'unbiased'
-        has expectation equal to the true ratio for each household, so
-        sample moments of it (as in an Euler equation) are unbiased for the
-        moments of the truth; 'naive' overstates them by exp(variance/2).
+        (see ``antilog``) with the variance from ``sdf_var``.  With normal
+        measurement error of known variance, 'unbiased' has expectation
+        equal to the true ratio.  The estimated variance is a plug-in.
+        Supply the discount factor separately.  See ``cfe.sdf.SDF`` for
+        the within component.
         'posterior' assumes the log SDF is normal within market-periods.
         It is for predicting a household's SDF, not for an Euler equation,
         and it is fragile: in a simulation with heavy-tailed changes in w
@@ -3501,14 +3530,7 @@ naive ratio.
         """
         x = self.log_sdf(k=k,lag=lag,nominal=nominal)
         P = self.sdf_var(k=k,lag=lag,nominal=nominal,cov=cov,persistent=persistent,parts=True)
-        v = P.sum(axis=1,skipna=False)
-        shared = 0.
-        if estimator=='posterior':
-            # Shrink for the household's own error only; the error of the
-            # intercepts is shared by the market-period (see antilog).
-            v,shared = P['own'],(v - P['own']).reindex(x.index)
-
-        return antilog(x,v.reindex(x.index),estimator,shared=shared).rename('sdf')
+        return _ratio(x,P,estimator)
 
     def cross_good_autocov(self,lags=(0,1,2,3)):
         """Autocovariances of w free of good-specific error (see cross_good_autocov)."""
@@ -3825,6 +3847,279 @@ def read_pickle(fn,cache_dir=None):
     return Regression(**R)
 
 #+end_src
+* Household ratios in =cfe.sdf=
+
+The =SDF= object holds the fitted regression, component, lag and covariance choices fixed while \(k\) varies.
+With a fitted =Regression= named =r= and complete reporting of the fitted goods, use
+
+#+begin_src python :tangle no
+from cfe.sdf import SDF
+
+m = SDF(r, component='within', lag=1, cov='good', persistent=True)
+x = m.log(k=1.2)
+v = m.log_var(k=1.2)
+ratio = m.ratio(k=1.2, estimator='unbiased')   # exp(x - v/2)
+#+end_src
+
+The correction is exact for normal log errors of known variance and uses an estimate of that variance here.
+The within ratio omits the common change and the discount factor.
+To restore a level for an Euler equation the application must supply the corresponding change in the chosen units, with its sampling error and covariance.
+When the roster changes, the fitted market effects can change differently from the raw means.
+The =real= and =nominal= components reproduce the corresponding =Regression= calls.
+The nominal component uses the fitted \(\hat\pi\), which need not be the appropriate deflator under relative price changes.
+
+** A household that misses a wave
+
+From the CFEDemands root with the project environment installed, run the following.
+The household that misses wave 2 contributes to the estimated change between waves 1 and 3.
+Only household 1 supplies adjacent pairs.
+Both its log ratios are \(1/2\) at \(k=1\).
+
+#+begin_src sh :tangle no
+(cd Empirics && ../tangle.sh regression.org)
+poetry run python - <<'PY'
+import numpy as np
+import pandas as pd
+from cfe import Regression
+from cfe.sdf import SDF
+
+idx = pd.MultiIndex.from_tuples([(1,1,'A'), (1,2,'A'), (1,3,'A'),
+                                 (2,1,'A'), (2,3,'A')], names=['i','t','m'])
+w = pd.Series([0., 0., 0., 0., 2.], index=idx)
+m = SDF(Regression(w=w), component='within')
+np.testing.assert_allclose(m.log(), [np.nan, .5, .5, np.nan, np.nan])
+print(m.log().dropna().round(6).tolist())    # [0.5, 0.5]
+PY
+#+end_src
+
+Levels alone suffice for =log= and the naive ratio.
+The variance and corrected ratios require the fitted residuals and elasticities.
+
+** The projection and its variance
+
+For =within= let \(A\) indicate households, \(B\) market-periods and \(D\) the requested differences.
+Fit both sets of effects on the observed levels with equal weights.
+Frisch--Waugh--Lovell gives
+\[
+   H=B^\top M_A B,\qquad \hat\gamma=H^+ B^\top M_A\hat w,\qquad
+   \log R_i=-k(D_i\hat w-D_i B\hat\gamma).
+\]
+The household effect drops out of the difference.
+A household observed in waves 1 and 3 helps estimate the market effects even if the requested lag is one.
+Every pair links two market-periods in the same connected component.
+Fixing one effect per component therefore gives the same differences as the generalized inverse.
+
+With complete reporting the vectors \(a_c\) in =_WStage= are constant across cells and so are the \(U_c\).
+Both the error in the fitted market-period intercept and the error from centering on good means drop out of the within projection.
+Write \(V\) for the covariance of the remaining own errors \(a^\top\epsilon_c\).
+For all pairs joining the same market-periods, the estimated contrast has the same weights \(q=M_A B H^+ B^\top D_i^\top\).
+The sampling variance given \(\beta\) is
+\[
+   k^2\left(D_i V D_i^\top + q^\top V q - 2 D_i V q\right).
+\]
+Even the variance for adjacent waves can involve every lag.
+If the estimated lag covariances give a negative variance beyond roundoff, =log_var= warns and leaves that pair missing.
+The calculation uses the error assumptions of =sdf_var= and treats the roster as given.
+It does not correct for selective attrition.
+
+#+begin_src python :tangle ../cfe/sdf.py
+def _own_covariance(W,cov,persistent):
+    """Sparse covariance of a'eps on a complete panel of goods (ledger, section 5)."""
+    rows,_ = W.pairs(0)
+    v = W.form(W.a,W.a,rows,rows,0,cov)
+    V = sparse.diags(v,format='csr')
+    if persistent:
+        # Store just the observed pairs.  Even a household with a gap can
+        # contribute to the covariance of a fitted market contrast.
+        blocks = []
+        for lag in range(1,W.periods):
+            r,p = W.pairs(lag)
+            if len(r):
+                blocks.append((r,p,W.form(W.a,W.a,r,p,lag,cov)))
+        if blocks:
+            r,p,c = (np.concatenate(x) for x in zip(*blocks))
+            lower = sparse.csr_matrix((c,(r,p)),shape=V.shape)
+            V = V + lower + lower.T
+    return V
+
+
+class _Within:
+    """Absorb household effects, then solve in market-periods only."""
+    def __init__(self,w,lag):
+        self.index = w.index
+        prev = _lag_rows(w.index,lag)
+        self.rows = np.flatnonzero(prev>=0)
+        self.p = prev[self.rows]
+        self.log = pd.Series(np.nan,index=w.index,name='log_sdf')
+        if not len(self.rows):
+            return
+
+        hh,_ = _panel_codes(w.index)
+        tm = pd.factorize(w.index.droplevel('i'))[0]
+        self.hh,self.tm = hh,tm
+        self.count = np.bincount(hh)
+        C = sparse.csr_matrix((np.ones(len(w)),(hh,tm)))   # A'B
+        H = sparse.diags(np.bincount(tm),dtype=float) - C.T @ sparse.diags(1./self.count) @ C
+        _,component = sparse.csgraph.connected_components(H,directed=False)
+        free = np.ones(H.shape[0],dtype=bool)
+        free[np.unique(component,return_index=True)[1]] = False
+        self.free = free
+        self.solve = sparse.linalg.factorized(H.tocsc()[free,:][:,free])
+
+        x = w.to_numpy(dtype=float)
+        g = self._effects(np.bincount(tm,weights=self._demean(x)))
+        net = x - g[tm]
+        self.log.iloc[self.rows] = net[self.p] - net[self.rows]
+
+    def _demean(self,x):
+        return x - (np.bincount(self.hh,weights=x)/self.count)[self.hh]
+
+    def _effects(self,rhs):
+        g = np.zeros_like(rhs)
+        g[self.free] = self.solve(rhs[self.free])
+        return g
+
+    def variance(self,W,cov,persistent):
+        """Diagonal of L V L' for L = D M_[A,B], without forming L."""
+        out = np.full(len(self.index),np.nan)
+        r,p = self.rows,self.p
+        if len(r):
+            order = W.index.get_indexer(self.index)
+            V = _own_covariance(W,cov,persistent)[order,:][:,order]
+            v = V.diagonal()
+            own = v[r] + v[p] - 2*np.asarray(V[r,p]).ravel()
+            # One solve per distinct transition, shared by all its pairs.
+            groups = pd.Series(np.arange(len(r))).groupby([self.tm[r],self.tm[p]])
+            for (t,s),group in groups:
+                j = group.to_numpy()
+                d = np.zeros(len(self.free))
+                d[t],d[s] = 1.,-1.
+                q = self._demean(self._effects(d)[self.tm])
+                Vq = V @ q
+                out[r[j]] = own[j] + q @ Vq - 2*(Vq[r[j]] - Vq[p[j]])
+
+            # Pairwise bounds on gamma need not give a PSD matrix across lags.
+            tol = 1e-12*np.max(v)
+            bad = out < -tol
+            if bad.any():
+                warnings.warn("Negative within variance from estimated lag covariances. "
+                              "Returning NaN for affected pairs.",stacklevel=3)
+                out[bad] = np.nan
+            out = np.maximum(out,0.)
+        return pd.Series(out,index=self.index,name='sdf_var')
+
+
+def _ratio(x,P,estimator):
+    """Real or nominal ratio, including the legacy posterior decomposition."""
+    v = P.sum(axis=1,skipna=False)
+    shared = 0.
+    if estimator=='posterior':
+        # Shrink only the own error.  The fitted intercept error is shared.
+        v,shared = P['own'],(v - P['own']).reindex(x.index)
+    return antilog(x,v.reindex(x.index),estimator,shared=shared).rename('sdf')
+
+
+@dataclass(frozen=True,eq=False)
+class SDF:
+    """Household marginal utility ratios from a fitted Regression r.
+
+    component : {'real','nominal','within'}
+        'real' gives -k times the change in w on the log scale.  'nominal'
+        also subtracts the change in the fitted pi, assuming that deflator
+        is appropriate.  'within' differences residuals after removing
+        household and market-period effects from levels on the full roster.
+        It requires complete goods reporting and omits the common component.
+    lag : int
+        Positive number of waves on the panel calendar.
+    cov : {'good','hc2'}
+        Pooled good-specific or leverage-adjusted error covariance.
+    persistent : bool
+        Allow serial correlation within household and good.
+
+    Results follow the index of w with NaN where the earlier row is absent.
+    Supply the discount factor separately.  A within ratio on its own
+    cannot price an asset.  A saturated fixed-effect fit gives a mechanical
+    ratio of one.  Construct a new object after changing the regression.
+    """
+    r: object
+    component: str = 'real'
+    lag: int = 1
+    cov: str = 'good'
+    persistent: bool = True
+
+    def __post_init__(self):
+        if self.component not in ('real','nominal','within'):
+            raise ValueError("component must be 'real', 'nominal' or 'within'.")
+        if isinstance(self.lag,bool) or not isinstance(self.lag,(int,np.integer)) or self.lag<1:
+            raise ValueError("lag must be a positive integer.")
+        if self.cov not in ('good','hc2'):
+            raise ValueError("cov must be 'good' or 'hc2'.")
+        if not isinstance(self.persistent,(bool,np.bool_)):
+            raise ValueError("persistent must be True or False.")
+
+    @cached_property
+    def _stage(self):
+        return self.r._wstage()
+
+    @cached_property
+    def _within(self):
+        w = self.r.get_w()
+        if not np.isfinite(w.to_numpy(dtype=float)).all():
+            raise ValueError("Supply finite w on the observed household rows.")
+        # w alone suffices for a point calculation.  Check the reporting
+        # assumption whenever the fitted residuals are available.
+        if self.r.e3 is not None:
+            W = self._stage
+            if (len(W.index)!=len(w) or not W.index.is_unique
+                    or (W.index.get_indexer(w.index)<0).any()):
+                raise ValueError("w and w-stage residuals must cover the same cells.")
+            if not W.ok.all() or not W.obs.all():
+                raise ValueError("within requires complete reporting of at least two fitted goods.")
+        return _Within(w,self.lag)
+
+    @cached_property
+    def _within_var(self):
+        fit = self._within
+        if self.r.e3 is None:
+            raise ValueError("Within variance requires the fitted w-stage residuals and beta.")
+        return fit.variance(self._stage,self.cov,self.persistent)
+
+    def log(self,k=1.):
+        """Log ratio, dated at the later wave."""
+        if self.component=='within':
+            return k*self._within.log
+        return log_sdf(self.r.get_w(),k,self.lag,
+                       self.r.get_pi() if self.component=='nominal' else None)
+
+    def _parts(self,k):
+        return sdf_var(self._stage,None,k,self.lag,self.component=='nominal',
+                       self.cov,self.persistent,parts=True)
+
+    def log_var(self,k=1.):
+        """Sampling variance of the log ratio, conditional on the fitted beta."""
+        if self.component=='within':
+            return k**2*self._within_var
+        v = self._parts(k).sum(axis=1,skipna=False)
+        return v.reindex(self.r.get_w().index).rename('sdf_var')
+
+    def ratio(self,k=1.,estimator='unbiased'):
+        """Antilog of the log ratio.  See antilog for the assumptions.
+
+        'unbiased' subtracts half the estimated variance on the log scale,
+        'flat' adds it and 'naive' omits it.  The posterior prediction for
+        real and nominal ratios assumes shared intercept errors within a
+        market-period.  The within projection changes that dependence.
+        """
+        if self.component=='within' and estimator=='posterior':
+            raise ValueError("posterior is unavailable for the within projection.")
+        x = self.log(k)
+        if estimator=='naive':
+            return antilog(x,0.,estimator).rename('sdf')
+        if self.component=='within':
+            return antilog(x,self.log_var(k),estimator).rename('sdf')
+        return _ratio(x,self._parts(k),estimator)
+#+end_src
+
 * Bootstrap of the whole estimator
 The variances of the section on what $\pi$ and $w$ identify take $\beta$
 as known.  For a household's own $\hat w$ that costs little.  For what
@@ -5312,6 +5607,7 @@ import pandas as pd
 import pytest
 from cfe import dgp
 import cfe.regression as rgsn
+from cfe.sdf import SDF
 from cfe.regression import (Mpi, estimate_w, estimate_pi, w_var, w_cov, w_acov, pi_var,
                             sdf_var, sdf_mean_var, level_var, log_sdf, antilog,
                             cross_good_autocov, goods_scatter_var)
@@ -5990,6 +6286,179 @@ if __name__ == '__main__':
     test_regression_methods()
     print("ok")
 #+end_src
+** Tests for the within component and the SDF interface
+
+#+begin_src python :tangle ../cfe/test/test_sdf.py
+def _roster(paths):
+    """Observed levels, with calendars that are not consecutive integers."""
+    idx = pd.MultiIndex.from_tuples([(i,2000+3*t,'A') for i,path in enumerate(paths)
+                                     for t in path],names=['i','t','m'])
+    return pd.Series(np.arange(len(idx),dtype=float),index=idx)
+
+
+def _unit_errors(w,correlations):
+    """Choose the good variances so that Var(a'eps) = 1."""
+    b = pd.Series([.5,1.,1.5],index=pd.Index(list('abc'),name='j'))
+    e = pd.DataFrame(0.,index=w.index,columns=b.index)
+    m = SDF(rgsn.Regression(w=w,beta=b,e3=e),component='within')
+    m._stage._gamma = {l: np.full(len(b),rho*(b@b)) for l,rho in enumerate(correlations)}
+    return m
+
+
+def test_within_gap():
+    w = _roster([[0,1,2],[0,2]])
+    w[:] = [0.,0.,0.,0.,2.]
+    m = _unit_errors(w,[1.,.5,.25])
+    np.testing.assert_allclose(m.log(2.), [np.nan,1.,1.,np.nan,np.nan])
+    np.testing.assert_allclose(m.log_var(), [np.nan,3/16,3/16,np.nan,np.nan])
+    np.testing.assert_allclose(m.ratio(2.).dropna(), np.exp(1.-2*3/16))
+    np.testing.assert_allclose(m.ratio(2.,'flat').dropna(), np.exp(1.+2*3/16))
+    np.testing.assert_allclose(m.ratio(2.,'naive').dropna(), np.exp(1.))
+    np.testing.assert_allclose(m.log_var(3.), 9*m.log_var())
+    assert m.ratio().name=='sdf' and m.log_var().name=='sdf_var'
+    with pytest.raises(ValueError,match='posterior'):
+        m.ratio(estimator='posterior')
+    m2 = SDF(m.r,component='within',lag=2)
+    np.testing.assert_allclose(m2.log(), [np.nan,np.nan,1.,np.nan,-1.])
+    # A missing earlier wave is never bridged to produce a one-wave pair.
+    empty = SDF(m.r,component='within',lag=3)
+    assert empty.log().isna().all() and empty.ratio().isna().all()
+
+
+def test_within_balanced_and_disconnected():
+    # Reused labels force the package's (i,m) household key.
+    w = _roster([[0,1,2]]*4)
+    w[:] = np.random.default_rng(19).normal(size=len(w))
+    w = pd.concat([w,3*w.rename(index={'A':'B'},level='m')]).sort_index()
+    centered = w - w.groupby(['t','m']).transform('mean')
+    expected = -1.5*centered.groupby(['i','m']).diff()
+    m = _unit_errors(w,[1.,.4,.2])
+    pd.testing.assert_series_equal(m.log(1.5),expected.rename('log_sdf'))
+    np.testing.assert_allclose(m.log_var().dropna(), 2*(1-.4)*(1-1/4))
+    # Arbitrary household and market-wave shifts, plus an isolated singleton.
+    i,t,market = (w.index.get_level_values(k) for k in ('i','t','m'))
+    shifted = w + np.asarray((i+2*t)*(1+(market=='A')))
+    shifted.loc[(99,2000,'C')] = 30.
+    x = SDF(rgsn.Regression(w=shifted),'within').log(1.5)
+    pd.testing.assert_series_equal(x.reindex(w.index),m.log(1.5),atol=1e-10)
+    assert np.isnan(x.iloc[-1])
+    saturated = _unit_errors(_roster([[0,1],[1,2]]),[1.,.4,.2])
+    np.testing.assert_allclose(saturated.ratio().dropna(),1.,atol=1e-12)
+    np.testing.assert_allclose(saturated.log_var().dropna(),0.,atol=1e-12)
+
+
+def test_within_variances_exact():
+    # Movers, gaps, a singleton and a deliberately different ordering of w
+    # and the residuals.  Compute the linear map from y by perturbation.
+    rng = np.random.default_rng(91)
+    cells = [(i,t,m) for i,path in enumerate(['ABA','AAA','B-B','ABB','BBA','-A-'])
+             for t,m in enumerate(path) if m!='-']
+    beta = pd.Series([.4,.7,1.,1.3],index=pd.Index(list('abcd'),name='j'))
+    idx = pd.MultiIndex.from_tuples([(*c,j) for c in cells for j in beta.index],
+                                    names=['i','t','m','j'])
+    y = pd.Series(rng.normal(size=len(idx)),index=idx)
+    w,_,_,e = _stage(y,beta)
+    r = rgsn.Regression(w=w.iloc[::-1],beta=beta,e3=e)
+    Lw = np.empty((len(w),len(y)))
+    for col in range(len(y)):
+        y1 = y.copy()
+        y1.iloc[col] += 1.
+        Lw[:,col] = _stage(y1,beta)[0] - w
+
+    i,t,market = (w.index.get_level_values(k).to_numpy() for k in ('i','t','m'))
+    X = np.column_stack([pd.get_dummies(i,dtype=float),
+                         pd.get_dummies(list(zip(t,market)),dtype=float)])
+    M = np.eye(len(w)) - X @ np.linalg.pinv(X)
+    yi,yt,yj = (y.index.get_level_values(k).to_numpy() for k in ('i','t','j'))
+    same = (yi[:,None]==yi) & (yj[:,None]==yj)
+    sig2 = np.array([.04,.09,.16,.25])
+    for lag in (1,2):
+        pairs = [(a,b) for a in range(len(w)) for b in range(len(w))
+                 if i[a]==i[b] and t[a]-t[b]==lag]
+        a,b = np.array(pairs).T
+        L = -1.7*(M[a] - M[b])
+        for persistent in (False,True):
+            rho = .5 if persistent else 0.
+            S = same*sig2[beta.index.get_indexer(yj)]*rho**np.abs(yt[:,None]-yt)
+            exact = np.diag((L@Lw) @ S @ (L@Lw).T)
+            for cov in ('good','hc2'):
+                m = SDF(r,'within',lag,cov,persistent)
+                W = m._stage
+                assert W.index.equals(w.index)
+                W._gamma = {l: .5**l*sig2 for l in range(W.periods)}
+                assert m.log().index.equals(r.w.index)
+                np.testing.assert_allclose(m.log(1.7).reindex(w.index[a]), L@w, atol=1e-12)
+                v = m.log_var(1.7)
+                assert v.index.equals(r.w.index) and v.notna().sum()==len(a)
+                got = v.reindex(w.index[a])
+                if cov=='good':
+                    np.testing.assert_allclose(got,exact,atol=1e-12)
+                lags = range(1,W.periods) if persistent else ()
+                ref = [W.linear_var(row[:,None]*W.a,cov,lags,centered=True) for row in L]
+                np.testing.assert_allclose(got,ref,atol=1e-12)
+
+
+def test_within_guards():
+    w = _roster([[0,1],[0,2],[0,1,2]])
+    m = _unit_errors(w,[1.,.99,-.99])
+    with pytest.warns(UserWarning,match='Negative within variance'):
+        v = m.log_var()
+    assert np.isnan(v.iloc[1]) and np.isnan(m.ratio().iloc[1])
+    assert np.isfinite(m.log().iloc[1]) and v.notna().sum()==2
+    for bad in (dict(component='other'),dict(lag=0),dict(lag=1.5),
+                dict(cov='bad'),dict(persistent='False')):
+        with pytest.raises(ValueError):
+            SDF(m.r,**bad)
+    with pytest.raises(ValueError,match='residuals'):
+        SDF(rgsn.Regression(w=w),'within').log_var()
+    with pytest.raises(ValueError,match='same cells'):
+        SDF(rgsn.Regression(w=w.iloc[:-1],beta=m.r.beta,e3=m.r.e3),'within').log()
+    m.r.e3.iloc[0,0] = np.nan
+    with pytest.raises(ValueError,match='complete reporting'):
+        SDF(m.r,'within').ratio()
+
+
+def test_sdf_interface():
+    y,d,_ = dgp.frisch_panel(**_design(N=85,p_obs=1.),sd_e=.4,rng=24)
+    r = rgsn.Regression(y=y,d=d,w_solver='closed_form')
+    for nominal in (False,True):
+        for cov in ('good','hc2'):
+            m = SDF(r,'nominal' if nominal else 'real',lag=2,cov=cov,persistent=False)
+            for k in (.5,2.):
+                pd.testing.assert_series_equal(m.log(k),r.log_sdf(k,2,nominal))
+                pd.testing.assert_series_equal(m.log_var(k),r.sdf_var(k,2,nominal,cov,False))
+                for est in ('naive','unbiased','flat','posterior'):
+                    pd.testing.assert_series_equal(m.ratio(k,est),r.sdf(k,2,nominal,est,cov,False))
+    m = SDF(r,'within')
+    dw = (r.w - r.w.groupby(['t','m']).transform('mean')).groupby('i').diff()
+    pd.testing.assert_series_equal(m.log(),(-dw).rename('log_sdf'))
+    assert m.ratio().notna().sum()==dw.notna().sum()
+
+
+def test_within_coverage():
+    """Redraw errors at fixed beta, welfare weights and household roster."""
+    rng = np.random.default_rng(253)
+    N,T,J,k = 140,5,7,1.5
+    w = dgp.welfare_panel(N,T,rng=rng)
+    obs = np.repeat(rng.random((N,T,1))<.78,J,axis=2)
+    beta = np.linspace(.4,1.3,J)
+    covered,ratios = [],[]
+    for rep in range(50):
+        y,d,truth = dgp.frisch_panel(beta,w,obs=obs,sd_e=np.linspace(.4,.7,J),rho_e=.45,rng=rng)
+        if rep==0:
+            levels = truth['w'].reindex(d.index)
+            target = SDF(rgsn.Regression(w=levels),'within').log(k).dropna()
+        what,_,_,e = _stage(y,truth['beta'])
+        m = SDF(rgsn.Regression(w=what,e3=e,beta=truth['beta']),'within')
+        err = m.log(k).reindex(target.index) - target
+        v = m.log_var(k).reindex(target.index)
+        assert (v>0).all()
+        covered.append((err.abs()<=1.96*np.sqrt(v)).mean())
+        ratios.append((m.ratio(k).reindex(target.index)/np.exp(target)).mean())
+    assert abs(np.mean(covered)-.95)<.015
+    assert abs(np.mean(ratios)-1)<.01
+#+end_src
+
 ** Tests for the bootstrap
 These check the mechanics of =cfe.bootstrap= on a small simulated
 panel: that a sample is the data with units repeated, that a draw
