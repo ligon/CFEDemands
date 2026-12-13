@@ -7315,9 +7315,12 @@ class _JointMap:
         self.sigma2 = (W.e**2).sum()/df if df else np.nan
         self.R = sparse.block_diag(R,format='csr')[:,np.argsort(np.concatenate(reports))]
         self.F = sparse.block_diag(F,format='csr')[np.argsort(np.concatenate(cells))]
-        K = sparse.block_diag(K,format='csr')
-        self.T = self.F @ K
-        self.P = sparse.block_diag(P,format='csr') @ K
+        # Keep the inverse for downstream contrasts of the fitted item
+        # effects. K R maps reports to the intercepts orthogonal to beta,
+        # before shifting the origin. Rows follow markets and observed goods.
+        self.K = sparse.block_diag(K,format='csr')
+        self.T = self.F @ self.K
+        self.P = sparse.block_diag(P,format='csr') @ self.K
 
     def omega(self,W,cov,persistent):
         """Covariances of reports from the same household on the same good."""
@@ -7691,6 +7694,16 @@ def test_joint_sdf_dense(cov,persistent):
     np.testing.assert_allclose(r.pi_var('homoskedastic',False),s2*np.diag(P @ P.T),atol=1e-11)
 
     stage = r._wstage()
+    joint = stage.joint
+    net = (y-gd).unstack('j').reindex(stage.index).to_numpy()[stage.obs]
+    # Remove the beta projection of each dense fit's item intercepts.
+    raw = r.Ar + r.pi
+    intercepts = []
+    for tm in stage.markets:
+        c = raw.loc[tm]
+        load = b.reindex(c.index)
+        intercepts.extend(c-load*(load@c)/(load@load))
+    np.testing.assert_allclose(joint.K @ (joint.R @ net),intercepts,atol=1e-10)
     if cov=='good':
         moments = np.array([stage.gamma(l) for l in range(3)])
         omega = moments[abs(t[:,None]-t),good]
