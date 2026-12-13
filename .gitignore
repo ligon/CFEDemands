@@ -44,6 +44,7 @@ cfe/test/*.py
 /env/
 /cfe/regression.py
 /cfe/sdf.py
+/cfe/joint.py
 /cfe/bootstrap.py
 cfe/stochastic_test/
 

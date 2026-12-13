@@ -6847,3 +6847,398 @@ if __name__ == '__main__':
     test_attach_survives_get_pi_and_pickle()
     test_refuses_a_fit_it_cannot_reproduce()
 #+end_src
+
+* Experimental joint fit of welfare and item effects
+In a market-period, let \(B_{ij}=\beta_j\) on reports and zero elsewhere, and
+let \(D\) be diagonal with \(D_{ii}=\sum_j B_{ij}^2\).
+Project each household's reported expenditures on its loadings to get \(u\).
+Eliminating the household effects leaves a system of order the number of goods,
+\[
+ H=\mathrm{diag}(n)-B^\top D^{-1}B,\qquad
+ Hc=\left(\sum_{i\text{ reporting }j}y_{ij}\right)_j-B^\top u,\qquad
+ w=u-D^{-1}Bc .
+\]
+On connected support the null direction is \(\beta\).
+Subtract from \(c\) the loading times the slope from regressing \(c\) on a constant and \(\beta\), weighted by reporter counts.
+The remaining intercept is \(\pi\) and the residual is \(A\).
+This normalization uses the fitted item effects since the households reporting each good may have different mean welfare.
+With constant loadings only the centered scores are returned.
+
+Given a fitted =r=, use =JointW.from_regression(r)= to hold its controls and loadings fixed.
+The fit is separate from =r.w= and its standard errors.
+For a small example, from the CFEDemands root after tangling run
+
+#+begin_src sh :tangle no
+poetry run python - <<'PY'
+import pandas as pd
+from cfe.joint import JointW
+
+idx = pd.MultiIndex.from_tuples([(0,0,'M',1), (0,0,'M',2), (1,0,'M',2),
+                                 (1,0,'M',3), (2,0,'M',1), (2,0,'M',2),
+                                 (2,0,'M',3)], names=['i','t','m','j'])
+fit = JointW(pd.Series([1.,0.,0.,-1.,1.,0.,-1.], index=idx),
+             pd.Series({1:1., 2:2., 3:1.}))
+h = pd.Series([1.,-1.,0.], index=fit.w.index)
+print(fit.q.round(8).abs().tolist(), fit.df_resid)
+print(round(fit.covariance(h, omega='iid').iloc[0,0], 8))
+PY
+#+end_src
+
+Expect =[0.0, 0.0, 0.0] 2= and =0.0=.
+The two households reporting different baskets have identical welfare in this noise-free example.
+With survey data a zero residual variance deserves investigation.
+
+#+begin_src python :tangle ../cfe/joint.py
+"""Experimental joint welfare and item fit, conditional on controls and beta.
+
+See the CFEDemands_agent estimating-w ledger (2026-12-13), sections 2-5.
+"""
+import numpy as np
+import pandas as pd
+from scipy import sparse
+
+
+class _Market:
+    """Eliminate the households, solve for the goods, and retain the adjoint."""
+
+    def __init__(self, i, j, b, y):
+        n = np.bincount(j)
+        d = np.bincount(i, weights=b[j]**2)
+        B = sparse.csr_matrix((b[j], (i, j)), shape=(len(d), len(b)))
+        A = B.multiply((1/d)[:, None]).tocsr()
+        # Rank alone can miss disconnection after a long floating-point sum.
+        overlap = B.T @ A
+        if sparse.csgraph.connected_components(overlap, directed=False, return_labels=False) > 1:
+            raise ValueError("Disconnected household-good support.")
+        H = np.diag(n) - overlap.toarray()
+        H = (H + H.T)/2
+        values, vectors = np.linalg.eigh(H)
+        tol = np.finfo(float).eps * max(n) * max(len(b), 10)
+        if len(b) > 1 and values[1] <= tol:
+            raise ValueError("Numerically singular household-good support.")
+        V = vectors[:, 1:]
+        K = (V / values[1:]) @ V.T
+
+        a = b[j] / d[i]
+        u = np.bincount(i, weights=a*y)
+        c = K @ (np.bincount(j, weights=y) - B.T @ u)
+        w = u - A @ c
+        self.q = w - w.mean()
+        self.resid = y - b[j]*w[i] - c[j]
+        # Only levels need the possibly ill-conditioned count-weighted
+        # regression on (1,beta). Keep its noise out of q and residuals.
+        self.slope = None
+        if np.ptp(b) > np.sqrt(np.finfo(float).eps)*max(abs(b)):
+            z = b - np.average(b, weights=n)
+            self.slope = (n*z) / (n @ (z*z))
+            shift = self.slope @ c
+            self.w = w + shift
+            c = c - shift*b
+            self.pi = np.average(c, weights=n)
+            self.Ar = c - self.pi
+        else:
+            self.w = np.full_like(w, np.nan)
+            self.pi = np.nan
+            self.Ar = np.full_like(c, np.nan)
+        self.df = len(y) - len(d) - len(n) + 1
+        self.i, self.j, self.a = i, j, a
+        self.A, self.B, self.K = A, B, K
+
+    def weights(self, h, centered):
+        """Transpose of the above map, for columns of household contrasts."""
+        if centered:
+            h = h - h.mean(axis=0)
+        elif self.slope is None and h.any():
+            raise ValueError("Levels require varying loadings. Use centered=True for q.")
+        rhs = self.A.T @ h
+        if not centered and self.slope is not None:
+            rhs -= np.outer(self.slope, h.sum(axis=0))
+        v = self.K.T @ rhs
+        return self.a[:, None] * (h + self.B @ v)[self.i] - v[self.j]
+
+
+class JointW:
+    """Fit item effects and household welfare jointly on observed log expenditures.
+
+    y is a Series indexed by (i,t,m,j) net of the supplied controls. Pass
+    one finite entry per report and a Series beta indexed by good. Every
+    reported loading must be finite and nonzero. Each market-period must
+    be connected through shared goods. w uses reporter-count normalization,
+    q removes the unweighted household mean. When loadings do not vary
+    enough to separate levels, w, pi and Ar are missing for that market-period.
+
+    Inference treats the reporting pattern, controls and beta as fixed.
+    The covariance of the input errors must be specified explicitly.
+    """
+
+    @classmethod
+    def from_regression(cls, r):
+        """Use the same net expenditures and loadings as Regression.get_w."""
+        return cls((r.y - r.get_gamma_d()).dropna(), r.get_beta(compute_se=False))
+
+    def __init__(self, y, beta):
+        if not isinstance(y, pd.Series) or list(y.index.names) != ['i','t','m','j']:
+            raise ValueError("Supply reported y indexed by (i,t,m,j).")
+        if y.empty or not y.index.is_unique or not np.isfinite(y.to_numpy(float)).all():
+            raise ValueError("Supply finite, unique reports on a nonempty panel.")
+        if any((code < 0).any() for code in y.index.codes):
+            raise ValueError("Report labels must be present.")
+        if not isinstance(beta, pd.Series) or not beta.index.is_unique:
+            raise ValueError("Supply beta as a Series with unique goods.")
+
+        cells = y.index.droplevel('j').unique().sort_values()
+        items = y.index.droplevel('i').unique().sort_values()
+        self.w = pd.Series(index=cells, dtype=float, name='w')
+        self.q = pd.Series(index=cells, dtype=float, name='q')
+        self.pi = pd.Series(index=items.droplevel('j').unique(), dtype=float, name='pi')
+        self.Ar = pd.Series(index=items, dtype=float, name='Ar')
+        self.resid = pd.Series(index=y.index, dtype=float, name='resid')
+        self.df_resid = 0
+        self._blocks = []
+        for tm, rows in y.groupby(level=['t','m'], observed=True, sort=False).indices.items():
+            part = y.iloc[rows]
+            i, ix = part.index.droplevel('j').factorize()
+            j, jx = part.index.droplevel('i').factorize()
+            # MultiIndex.factorize can drop level names on the uniques.
+            b = beta.reindex(jx.get_level_values(2)).to_numpy(float)
+            if not np.isfinite(b).all() or (b == 0).any():
+                raise ValueError("Each observed good needs a finite nonzero loading.")
+            block = _Market(i, j, b, part.to_numpy(float))
+            pos = cells.get_indexer(ix)
+            self.w.iloc[pos] = block.w
+            self.q.iloc[pos] = block.q
+            self.pi.loc[tm] = block.pi
+            self.Ar.iloc[items.get_indexer(jx)] = block.Ar
+            self.resid.iloc[rows] = block.resid
+            self.df_resid += block.df
+            self._blocks.append((pos, rows, block))
+
+    def weights(self, contrasts, *, centered=False):
+        """Report weights for linear combinations of w (q if centered).
+
+        Supply a Series or columns of a DataFrame indexed by (i,t,m).
+        Omitted cells get zero weight. Each returned column is in the
+        order of resid and its product with the net reports gives the
+        corresponding contrast. Request a few contrasts at a time.
+        """
+        if isinstance(contrasts, pd.Series):
+            contrasts = contrasts.to_frame()
+        if (not isinstance(contrasts, pd.DataFrame) or not contrasts.index.is_unique
+                or list(contrasts.index.names) != list(self.w.index.names)
+                or not contrasts.index.isin(self.w.index).all()
+                or not contrasts.columns.is_unique):
+            raise ValueError("Supply unique contrast labels and observed (i,t,m) cells.")
+        h = contrasts.reindex(self.w.index, fill_value=0.).to_numpy(float)
+        if not np.isfinite(h).all():
+            raise ValueError("Contrast weights must be finite.")
+        L = np.empty((len(self.resid), h.shape[1]))
+        for pos, rows, block in self._blocks:
+            L[rows] = block.weights(h[pos], centered)
+        return pd.DataFrame(L, index=self.resid.index, columns=contrasts.columns)
+
+    def covariance(self, contrasts, omega, *, centered=False):
+        """Covariance conditional on controls and loadings, for columns of contrasts.
+
+        omega='iid' pools the joint residual sum of squares across all
+        market-periods under independent errors of equal variance.
+        Otherwise supply the report error covariance as a labeled DataFrame
+        or an array, sparse matrix or LinearOperator in resid order. Include all
+        relevant lags. Use centered=True to take contrasts of q.
+        """
+        L = self.weights(contrasts, centered=centered)
+        W = L.to_numpy()
+        if isinstance(omega, str) and omega == 'iid':
+            if self.df_resid <= 0:
+                raise ValueError("No residual degrees of freedom for iid variance.")
+            V = (W.T @ W) * (self.resid @ self.resid / self.df_resid)
+        else:
+            if isinstance(omega, pd.DataFrame):
+                if (not omega.index.is_unique or not omega.columns.is_unique
+                        or not omega.index.isin(L.index).all() or not omega.columns.isin(L.index).all()):
+                    raise ValueError("Invalid report labels in omega.")
+                omega = omega.reindex(index=L.index, columns=L.index).to_numpy(float)
+            if getattr(omega, 'shape', None) != (len(W), len(W)):
+                raise ValueError("Supply omega='iid' or a covariance in report order.")
+            V = W.T @ (omega @ W)
+            if not np.isfinite(V).all() or not np.allclose(V, V.T):
+                raise ValueError("Invalid covariance. Check omega and its report labels.")
+            if V.size:
+                # A shared item shock can cancel from every requested q.
+                V = (V+V.T)/2
+                vals, vecs = np.linalg.eigh(V)
+                if vals[0] < -1e-10*max(1., np.max(abs(V))):
+                    raise ValueError("omega implies a negative variance for a contrast.")
+                if vals[0] < 0:
+                    V = (vecs*np.maximum(vals, 0.)) @ vecs.T
+        return pd.DataFrame(V, index=L.columns, columns=L.columns)
+#+end_src
+
+** Tests of the joint fit
+#+begin_src python :tangle ../cfe/test/test_joint.py
+"""Small references for the joint estimator, independent of absorption."""
+import numpy as np
+import pandas as pd
+import pytest
+from scipy import sparse
+
+from cfe import Regression, dgp
+from cfe.joint import JointW
+from cfe.regression import Mpi, estimate_w
+
+
+def _dense(y, beta, weighted=True):
+    """Pin one good, fit the raw rows, then normalize by weighted regression."""
+    parts = []
+    for _, part in y.groupby(level=['t', 'm']):
+        goods = pd.get_dummies(part.index.get_level_values('j'), dtype=float)
+        homes = pd.get_dummies(part.index.get_level_values('i'), dtype=float)
+        b = beta.loc[goods.columns].to_numpy()
+        X = np.column_stack((homes.to_numpy()*(goods.to_numpy() @ b)[:, None],
+                             goods.to_numpy()[:, 1:]))
+        coef = np.linalg.lstsq(X, part.to_numpy(), rcond=None)[0]
+        c = np.r_[0., coef[homes.shape[1]:]]
+        scale = np.sqrt(goods.sum().to_numpy()) if weighted else np.ones(len(b))
+        _, slope = np.linalg.lstsq(np.column_stack((scale, scale*b)), scale*c, rcond=None)[0]
+        ix = part.index.droplevel('j').unique().sort_values()
+        parts.append(pd.Series(coef[:len(ix)]+slope, index=ix))
+    return pd.concat(parts).sort_index()
+
+
+def _panel():
+    mask = np.array([[[1,1,0],[1,1,1]], [[0,1,1],[1,1,0]],
+                     [[1,1,1],[0,1,1]], [[1,0,0],[0,1,1]]], bool)
+    y, _, truth = dgp.frisch_panel([.5,1.,1.6], np.arange(8).reshape(4,2)/7,
+                                   obs=mask, sd_e=.3, rng=13)
+    return y.sample(frac=1, random_state=4), truth['beta']
+
+
+def test_joint_levels_and_centering():
+    y, b = _panel()
+    y = pd.concat([y, y.rename(index={'M':'B'}, level='m') + 2])
+    fit = JointW(y, b.iloc[::-1])
+    w = _dense(y, b)
+    q = w - w.groupby(['t','m']).transform('mean')
+    wrong = _dense(y, b, weighted=False)
+    assert fit.w.index.equals(w.index)
+    assert (wrong-w).abs().max() > .001
+    for got, want in [(fit.w, w), (fit.q, q)]:
+        np.testing.assert_allclose(got, want, atol=1e-9, rtol=0)
+    pred = fit.w.reindex(y.index.droplevel('j')).to_numpy()*b.loc[y.index.get_level_values('j')].to_numpy()
+    pred += fit.Ar.reindex(y.index.droplevel('i')).to_numpy()
+    pred += fit.pi.reindex(y.index.droplevel(['i','j'])).to_numpy()
+    np.testing.assert_allclose(pred+fit.resid, y, atol=1e-9, rtol=0)
+    assert fit.df_resid == len(y)-len(w)-len(fit.Ar)+len(fit.pi)
+    print('levels, q, wrong origin', (fit.w-w).abs().max(), (fit.q-q).abs().max(),
+          (wrong-w).abs().max())
+
+
+def test_joint_complete_and_regression():
+    rng = np.random.default_rng(20)
+    y, d, truth = dgp.frisch_panel([.5,1.,1.6], rng.normal(size=(50,2)), rng=rng)
+    b = truth['beta']
+    reference = estimate_w(Mpi(y), b, solver='closed_form')[0]
+    delta = JointW(y, b).w - reference
+    print('complete', delta.abs().max())
+    assert delta.abs().max() < 1e-9
+    r = Regression(y=y, d=d, w_solver='closed_form')
+    original = r.get_w().copy()
+    fit = JointW.from_regression(r)
+    np.testing.assert_allclose(fit.w, original, rtol=0, atol=1e-9)
+    pd.testing.assert_series_equal(r.get_w(), original)
+
+
+def test_joint_baskets():
+    y, b = _panel()
+    idx = y.index[(y.index.get_level_values('t') == 0) & (y.index.get_level_values('i') != 3)]
+    b.iloc[:] = [1.,2.,1.]
+    shocks = pd.Series([1.,0.,-1.], index=b.index)
+    shock = pd.Series(shocks.loc[idx.get_level_values('j')].to_numpy(), index=idx)
+    old = estimate_w(Mpi(shock), b, solver='closed_form')[0]
+    joint = JointW(shock, b).q
+    np.testing.assert_allclose(old, [.2,-.2,0], atol=1e-12, rtol=0)
+    np.testing.assert_allclose(joint, 0., atol=1e-12, rtol=0)
+    print('joint, common intercept', joint.abs().max(), old.abs().max())
+
+
+def test_joint_error_covariance():
+    y, b = _panel()
+    fit = JointW(y, b)
+    h = pd.DataFrame(0., index=fit.w.index, columns=['first','second','change'])
+    h.loc[(0,0,'M'), 'first'] = h.loc[(1,0,'M'), 'second'] = 1.
+    h.loc[(0,1,'M'), 'change'] = 1.
+    h.loc[(0,0,'M'), 'change'] = -1.
+    hhj = y.index.droplevel('t')
+    sd = b.loc[y.index.get_level_values('j')].to_numpy()
+    omega = np.outer(sd, sd)*(.45*np.equal.outer(hhj.to_numpy(), hhj.to_numpy())
+                            + .55*np.eye(len(y)))
+    # Refit dense regressions, one unit perturbation per report.
+    F = np.array([_dense(pd.Series(unit, index=y.index), b) for unit in np.eye(len(y))])
+    for centered in [False, True]:
+        C = h - h.groupby(['t','m']).transform('mean') if centered else h
+        L = F @ C.to_numpy()
+        target = L.T @ omega @ L
+        got = fit.covariance(h.iloc[::-1], sparse.csr_matrix(omega), centered=centered)
+        np.testing.assert_allclose(got, target, atol=1e-9, rtol=0)
+        labelled = pd.DataFrame(omega, index=y.index, columns=y.index)
+        np.testing.assert_allclose(fit.covariance(h, labelled.iloc[::-1], centered=centered),
+                                   target, atol=1e-9, rtol=0)
+        np.testing.assert_allclose(fit.weights(h, centered=centered), L, atol=1e-9, rtol=0)
+        iid = fit.covariance(h, 'iid', centered=centered)
+        np.testing.assert_allclose(iid, (L.T @ L)*(fit.resid @ fit.resid)/fit.df_resid,
+                                   atol=1e-9, rtol=0)
+    # Three distinct omissions in the centered calculation.
+    own = np.zeros_like(F)
+    for row, (i,t,m,j) in enumerate(y.index):
+        goods = y.xs((i,t,m), level=['i','t','m']).index
+        own[row, h.index.get_loc((i,t,m))] = b[j]/(b.loc[goods]**2).sum()
+    wrong = own @ C.to_numpy()
+    errors = [np.max(abs(target - wrong.T @ omega @ wrong)),
+              abs(target[0,1]), abs(target[2,2] - (L.T @ np.diag(sd**2) @ L)[2,2])]
+    print('covariance, omit items, cross covariance, lags', np.max(abs(got.to_numpy()-target)), errors)
+    assert min(errors) > 1e-5
+    goods = y.index.get_level_values('j').to_numpy()
+    common = np.equal.outer(goods, goods).astype(float)
+    np.testing.assert_allclose(fit.covariance(h, common, centered=True), 0., atol=1e-12)
+
+
+def test_joint_support():
+    y, b = _panel()
+    first = y.xs(0, level='t', drop_level=False)
+    tree = first[first.index.get_level_values('i') < 2]
+    fit = JointW(tree, b)
+    h = pd.Series([1.,-1.], index=fit.w.index)
+    assert fit.df_resid == 0
+    assert fit.covariance(h, sparse.eye(len(tree))).iloc[0,0] > 0
+    with pytest.raises(ValueError, match='degrees of freedom'):
+        fit.covariance(h, 'iid')
+    with pytest.raises(ValueError, match='Disconnected'):
+        JointW(tree.drop(index=(0,0,'M',b.index[1])), b)
+    constant = JointW(tree, b*0+1)
+    assert constant.w.isna().all() and constant.q.notna().all()
+    near = JointW(tree, 1+1e-12*b)
+    assert near.w.isna().all()
+    np.testing.assert_allclose(near.q, constant.q, atol=1e-10, rtol=0)
+    with pytest.raises(ValueError, match='varying'):
+        constant.weights(h)
+    np.testing.assert_allclose(constant.weights(h, centered=True).T @ tree,
+                               [h @ constant.q], atol=1e-10)
+    with pytest.raises(ValueError, match='nonzero'):
+        JointW(y, b.iloc[1:])
+    with pytest.raises(ValueError, match='unique'):
+        JointW(pd.concat([y,y]), b)
+    with pytest.raises(ValueError, match='observed'):
+        fit.weights(h.rename(index={1:22}, level='i'))
+    with pytest.raises(ValueError, match='omega'):
+        fit.covariance(h, 'unknown')
+    with pytest.raises(ValueError, match='negative'):
+        fit.covariance(h, -sparse.eye(len(tree)))
+
+
+def test_joint_disconnected_after_many_reports():
+    # Each group has two goods. Summation error can mask the second null direction.
+    i = np.repeat(np.arange(2000), 2)
+    j = np.tile([0,1], 2000) + 2*(i >= 1000)
+    ix = pd.MultiIndex.from_arrays([i, i*0, i*0, j], names=['i','t','m','j'])
+    with pytest.raises(ValueError, match='Disconnected'):
+        JointW(pd.Series(1., index=ix), pd.Series([1.,2.,1.,2.]))
+#+end_src
