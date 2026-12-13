@@ -567,6 +567,13 @@ def estimate_stderrs(y,scale):
     return seb, mults_se, e1
 #+end_src
 ** Estimation of $A(r)$ and $w$
+
+By default =Regression.get_w= fits household welfare and market-period item effects jointly on the reports.
+For details see [[*Joint fit of welfare and item effects]] and [[*Propagating the joint fit]].
+The common-intercept estimator below remains available with =w_estimator='legacy'=.
+It fits one intercept for all the goods in a market-period, then estimates the item effects from the residuals.
+Both procedures give the same welfare estimates on complete baskets with identified levels.
+
 #+name: code:Ar_w
 #+begin_src python
 from scipy import sparse
@@ -574,7 +581,8 @@ from timeit import default_timer as timer
 
 def estimate_w(y,beta,verbose=False,solver='lsqr'):
     """
-    Estimate regression $Mpi(Y - widehat{gamma(d)})  =  A(r) + hat{beta}w + e$.
+    Legacy common-intercept fit on Mpi(y - gamma_d). For the default
+    Regression estimator use cfe.joint.JointW on y - gamma_d.
 
     solver : {'lsqr','closed_form'}
         'lsqr' (default) builds the sparse design and solves by LSQR.
@@ -713,6 +721,8 @@ def _estimate_w_closed_form(y0,beta):
     return what,Ar,Ar_se,e3
 #+end_src
 
+The next calculation concerns only the contribution of the household's own errors to the variance.
+In the joint fit $X$ is net of the estimated item effects as well as the market intercept and controls.
 For each cell $c=(i,t,m)$ the welfare weight is the within-cell
 projection of (residualized) log-expenditures onto \beta, computed over
 the goods $O_c$ actually observed in that cell:
@@ -833,8 +843,13 @@ def w_var(e,beta,cov='good',min_goods=2):
         raise ValueError(f"min_goods<2 is only valid with cov='homoskedastic', "
                          f"not cov={cov!r} (needs per-cell residual d.o.f.).")
 
-    E = e.unstack('j') if e.ndim==1 else e
+    joint = e.attrs.get('w_estimator')=='joint'
+    if joint and cov=='homoskedastic':
+        return w_cov(e,beta,min_goods=min_goods).D
+    if joint and cov in ('good','hc2'):
+        return w_acov(e,beta,lag=0,cov=cov).rename(None)
 
+    E = e.unstack('j') if e.ndim==1 else e
     if cov=='good':
         missing = [l for l in ('t','m') if l not in E.index.names]
         if missing:
@@ -877,11 +892,14 @@ def w_var(e,beta,cov='good',min_goods=2):
         d = B2.where(valid).sum(axis=1)
         return (num/d**2).where(Jc>=2)
 
+    if joint and cov in ('hc1','hc3'):
+        h = pd.DataFrame(_WStage(e,beta).joint.leverage,index=E.index,columns=E.columns)
     WE2 = E.multiply(beta,axis=1)**2                     # beta_j^2 e_cj^2
     if cov=='hc0':
         num = WE2.sum(axis=1)
     elif cov=='hc1':
-        num = WE2.sum(axis=1)*(Jc/(Jc-1).where(Jc>=2))
+        df = Jc-h.sum(axis=1) if joint else Jc-1
+        num = WE2.sum(axis=1)*(Jc/df.where(df>1e-12))
     elif cov in ('hc2','hc3'):
         # An observed good with leverage h_cj==1 (e.g. a 2-good cell where one
         # beta_j==0 -> only one *identifying* good) makes 1-h==0: that cell has
@@ -903,7 +921,7 @@ def w_var(e,beta,cov='good',min_goods=2):
     return (num/den**2).where(Jc>=2)
 
 #+end_src
-** Full covariance of $w$
+** Full covariance of $w$ with a common intercept
 =w_var= gives only the marginal variances (the diagonal of $V_w$).  For
 propagating $w$-uncertainty into a downstream generated-regressor problem
 the cross-cell covariance is needed too.  Because the $w$-stage is linear
@@ -1000,6 +1018,9 @@ def w_cov(e,beta,min_goods=2):
         ``w_var(e, beta, cov='homoskedastic')``; the extra positive term is
         the cost of estimating the (t,m) intercept.
     """
+    if e.attrs.get('w_estimator')=='joint':
+        from .joint import JointWCov
+        return JointWCov(_WStage(e,beta),min_goods)
     E = e.unstack('j') if e.ndim==1 else e
     beta = pd.Series(beta).reindex(E.columns)
     if not np.isfinite(beta.astype(float).to_numpy()).all():
@@ -1077,16 +1098,11 @@ def estimate_pi(y,b,w,Ar,gamma_d,verbose=False):
 #+end_src
 
 ** What $\pi$ and $w$ identify, and stochastic discount factors
-The intercept returned by =estimate_pi= is the least-squares $(t,m)$
-intercept of the regression that =estimate_w= fits: it equals the mean
-over the observations in $(t,m)$ of $y-\gamma^\T d$ less the mean of
-$\beta_j\hat w_c$.  Since $A(r)$ is orthogonal to $(1,\beta)$ across
-goods, weighting each good by its number of observations, the mean log
-expenditure on good $j$ at the average household is
-$\hat\pi+\beta_j\bar{\hat w}+A_j$, and so $\hat\pi$ is the intercept and
-the mean of $\hat w$ the slope of a regression across goods of mean log
-expenditures on $\beta_j$.  That orthogonality is all that identifies the
-level of $w$ in a market-period.
+In each market-period the joint fit normalizes the item effects $A(r)$ to be orthogonal to $(1,\beta)$, weighting each good by its number of reporters.
+Thus $\hat\pi$ is the mean of the fitted item intercepts with these weights.
+With complete baskets $\hat\pi$ and $\bar{\hat w}$ are also the intercept and slope of a regression of mean log expenditures net of controls on $\beta_j$ across goods.
+With incomplete baskets the households reporting one good may have different average welfare from those reporting another.
+The same regression of raw means need no longer recover the normalization.
 
 Under Frisch demands, $\log x_j=(1-b_j)\log p_j+b_jw$ with $w=-\log\lambda$
 and $\lambda$ the marginal utility of a unit of currency.  A uniform rise
@@ -1109,6 +1125,10 @@ deflates $\lambda$ differ by a contrast in those changes; see
 =cfe.dgp.implied_indices=.
 
 *** Sampling variance of $\hat\pi$
+
+For the joint fit, =pi_var= uses the price weights in [[*Propagating the joint fit]], including the covariance with the household score in nominal ratios.
+The scalar $V_{22}$ expressions below apply to the legacy common-intercept fit.
+
 With \beta treated as known and homoskedastic errors, the partitioned
 inverse used for =w_cov= gives $\Var(\hat\pi_{tm})=\sigma^2V_{22,tm}$ and
 $\Cov(\hat\pi_{tm},\hat w_c)=-\sigma^2U_cV_{22,tm}$ for a cell $c$ in
@@ -1152,12 +1172,12 @@ is of the order of one over the observations on a good.  Given the
 $\gamma_j(\ell)$ and \beta, every variance here is then exact; a test
 checks them against the linear map from $y$ to the estimates.
 
-The errors of $\hat w$ for one household in two periods are correlated
+The own errors of $\hat w$ for one household in two periods are correlated
 when the errors in its log expenditures on a good persist.  If
 $\gamma_j(\ell)$ is the covariance of those errors for good $j$ at lag
 $\ell$,
 \[
-   \Cov(\hat w_c,\hat w_{c'}) = \sum_{j\in O_c\cap O_{c'}}a_{cj}a_{c'j}\gamma_j(\ell),
+   \Cov(a_c^\T\epsilon_c,a_{c'}^\T\epsilon_{c'}) = \sum_{j\in O_c\cap O_{c'}}a_{cj}a_{c'j}\gamma_j(\ell),
 \]
 and the variance of a change is the sum of the two level variances less
 twice this.  Two estimators of the covariances of $\epsilon$ are offered.
@@ -1326,7 +1346,8 @@ from .sdf import _lag_rows, log_sdf, sdf_var, sdf_mean_var, antilog, _ratio
 class _WStage:
     """Arrays describing the w-stage regression, one row per cell c=(i,t,m).
 
-    With eps the errors in log expenditures, the error in w_hat_c is
+    Tagged joint residuals select _JointMap for propagation. With unmarked
+    legacy residuals and eps the errors in log expenditures, the error in w_hat_c is
     sum_j a_cj eps_cj - U_c err(pi_tm), and the error in the (t,m) intercept
     is V22_tm sum_{c in tm} sum_j m_cj eps_cj, where
 
@@ -1344,9 +1365,11 @@ class _WStage:
     Goods without a beta are left out throughout.  Market-periods are in
     sorted order, as in pi.
     """
-    def __init__(self,e,beta):
+    def __init__(self,e,beta,estimator=None):
         E = e.unstack('j') if e.ndim==1 else e
-        V = w_cov(E,beta)
+        if estimator is None:
+            estimator = e.attrs.get('w_estimator','legacy')
+        joint = estimator=='joint'
         b = pd.Series(beta).reindex(E.columns).to_numpy(dtype=float)
         Ev = E.to_numpy(dtype=float)
         obs = np.isfinite(Ev) & np.isfinite(b)[None,:]
@@ -1366,7 +1389,7 @@ class _WStage:
         self.h = np.where(obs & ok[:,None],b[None,:]**2/dd,0.)
         self.m = np.where(obs,1 - s[:,None]*b[None,:]/dd,0.)
         self.U = np.where(ok,s/dd[:,0],np.nan)
-        self.sigma2 = V.sigma2
+        self.joint = None
 
         tm = pd.MultiIndex.from_arrays([E.index.get_level_values('t'),
                                         E.index.get_level_values('m')],names=['t','m'])
@@ -1386,6 +1409,27 @@ class _WStage:
         # share 1/n_tmj of their variance.
         cnt = self.by_market(obs.astype(float))[self.tm]
         self.dof = np.where(cnt>1,1-1/np.maximum(cnt,2),1.)
+        if joint:
+            from .joint import _JointMap
+            if not np.array_equal(obs,np.isfinite(Ev)):
+                raise ValueError("Every observed good needs a finite loading.")
+            if not obs.any(axis=1).all():
+                raise ValueError("Joint residuals require a report for every cell.")
+            # Singletons enter the fit and the good means, even when their
+            # own variance isn't reported. HC2 uses the full hat diagonal.
+            self.a = np.where(obs,b[None,:]/dd,0.)
+            self.h = self.a*b
+            self.joint = _JointMap(self)
+            self.sigma2 = self.joint.sigma2
+            rem = 1-self.joint.leverage
+            self.z = np.divide(self.e,np.sqrt(np.maximum(rem,0.)),
+                               out=np.full_like(self.e,np.nan),where=rem>1e-12)
+            # Match remaining variance under iid errors. Per-good pooling
+            # with unequal variances remains a moment approximation.
+            self.dof = np.divide(rem,1-self.h,out=np.ones_like(rem),
+                                 where=(rem>1e-12) & (self.h<1-1e-12))
+        else:
+            self.sigma2 = w_cov(E,beta).sigma2
         self._gamma = {}
         self._pairs = {}
         self._centering = {}
@@ -1432,6 +1476,8 @@ class _WStage:
         """
         if lag in self._gamma:
             return self._gamma[lag]
+        if self.joint is not None and not np.isfinite(self.sigma2):
+            return np.full(len(self.b),np.nan)
         rows,p = self.pairs(lag)
         J = self.obs.shape[1]
         G = np.zeros((J,J))
@@ -1440,7 +1486,12 @@ class _WStage:
         for s in range(0,len(rows),chunk):
             r,q = rows[s:s+chunk],p[s:s+chunk]
             c = (self.obs[r] & self.obs[q]).astype(float)
-            y = c*self.e[r]*self.e[q]/np.sqrt(self.dof[r]*self.dof[q])
+            observe = c
+            if self.joint is not None:
+                # A fitted report with unit leverage provides no residual
+                # moment. Keep it among the inputs to the other equations.
+                observe = c * np.isfinite(self.z[r]) * np.isfinite(self.z[q])
+            y = observe*self.e[r]*self.e[q]/np.sqrt(self.dof[r]*self.dof[q])
             # M_c,jk M_c',jk = (a_cj a_c'j)(beta_k^2) for j != k, since
             # M_c,jk = -beta_j beta_k/d_c = -a_cj beta_k.  So over the
             # goods common to the pair its equations have the matrix
@@ -1449,9 +1500,9 @@ class _WStage:
             # X'X = (u'u) B B' + B (u*D)' + (u*D) B' + diag(D^2),
             # X'y = B (u'y) + D*y: sums over pairs of these need no array
             # of pairs by goods by goods.
-            u = c*self.a[r]*self.a[q]
+            u = observe*self.a[r]*self.a[q]
             B = c*(self.b**2)[None,:]
-            D = c*(1-self.h[r])*(1-self.h[q]) - u*B
+            D = observe*(1-self.h[r])*(1-self.h[q]) - u*B
             Bu = B*np.sqrt((u**2).sum(axis=1))[:,None]
             BD = B.T@(u*D)
             G += Bu.T@Bu + BD + BD.T + np.diag((D**2).sum(axis=0))
@@ -1581,7 +1632,10 @@ def w_acov(e,beta,lag=1,cov='good'):
 def pi_var(e,beta,cov='good',centered=True,persistent=True):
     """Sampling variance of the (t,m) intercepts pi_hat.
 
-    The intercept is estimated jointly with every w_c of its market-period.
+    Residuals from the joint fit carry the estimator in their attrs.
+    For these, propagate the reporter-weighted intercept of the fitted
+    item effects. The following V22 formula is for the legacy fit.
+
     With beta treated as known and homoskedastic errors its least-squares
     variance is sigma2*V22, with V22 as in ``w_cov``.  (The standard error
     ``estimate_pi`` returns is not one of pi_hat: it ignores that w is
@@ -1618,6 +1672,8 @@ def pi_var(e,beta,cov='good',centered=True,persistent=True):
     (beta the same for every good observed in the market-period).
     """
     W = e if isinstance(e,_WStage) else _WStage(e,beta)
+    if W.joint is not None:
+        return W.joint.pi_var(W,cov,centered,persistent)
     K = len(W.markets)
     if cov=='homoskedastic':
         v = W.by_market(W.m**2).sum(axis=1)
@@ -1648,6 +1704,9 @@ def pi_var(e,beta,cov='good',centered=True,persistent=True):
 def level_var(e,beta,power=1.,cov='good',common=True):
     """Sampling variance of ``power*w_hat`` for each cell.
 
+    Joint fits propagate the full correction from estimating item
+    effects. The scalar-intercept formula below applies to legacy fits.
+
     With ``common=False``, the part from the cell's own goods (``w_acov``
     at lag 0).  With ``common=True`` (the default) the whole variance: the
     error in w_hat_c is A_c - U_c E_tm, A_c from the cell's own goods and
@@ -1667,6 +1726,8 @@ def level_var(e,beta,power=1.,cov='good',common=True):
     Series indexed (i,t,m); NaN for cells with fewer than two goods.
     """
     W = e if isinstance(e,_WStage) else _WStage(e,beta)
+    if common and W.joint is not None:
+        return W.joint.level_var(W,power,cov)
     v = w_acov(W,None,lag=0,cov=cov).to_numpy().copy()
     if common:
         allc,_ = W.pairs(0)
@@ -1732,7 +1793,13 @@ def sdf_var(e,beta,k=1.,lag=1,nominal=False,cov='good',persistent=True,parts=Fal
 
     The log SDF is ``-k*(w_t - w_s)`` (real) or
     ``-k*(w_t - w_s) - (pi_t - pi_s)`` (nominal), ``s`` being ``lag`` periods
-    before ``t``.  Its error has a part from the household's own goods,
+    before ``t``. Use the fitted residuals with their estimator tag intact
+    or call r.sdf_var(). For the joint estimator 'common' includes the
+    fitted item effects and their weights depend on the household's
+    basket. 'cross' is twice the covariance with 'own'. The scalar
+    intercept formula below applies to the legacy fit.
+
+    Its error has a part from the household's own goods,
 
         k^2 [ Var(w_t) + Var(w_s) - 2 Cov(w_t,w_s) ],
 
@@ -1780,6 +1847,8 @@ def sdf_var(e,beta,k=1.,lag=1,nominal=False,cov='good',persistent=True,parts=Fal
     cell, or either cell has fewer than two goods.
     """
     W = _as_stage(e,beta)
+    if W.joint is not None:
+        return W.joint.sdf_var(W,k,lag,nominal,cov,persistent,parts)
     rows,p = W.pairs(lag)
     allc,_ = W.pairs(0)
 
@@ -1847,6 +1916,8 @@ def sdf_mean_var(e,beta,k=1.,lag=1,nominal=False,cov='good',persistent=True):
     households, or where an intercept involved is not identified.
     """
     W = _as_stage(e,beta)
+    if W.joint is not None:
+        return W.joint.sdf_var(W,k,lag,nominal,cov,persistent,mean=True)
     rows,p = W.pairs(lag)
     f = k*W.U - (1. if nominal else 0.)
     lags = range(1,W.periods) if persistent else ()
@@ -2662,12 +2733,19 @@ class Regression:
                  alltm=True,
                  Mpd=False,
                  w_solver='lsqr',
+                 w_estimator=None,
                  ,**kwargs):
         """To load data, use cfe.read_sql() or cfe.read_pickle().
 
         To instantiate from data on log expenditures (y) and household
         characteristics (d), supply each as pd.DataFrames, with indices for y
         (i,t,m) and columns (j,) and for d indices (i,t,m) and columns (k,).
+
+        New estimates use w_estimator='joint', fitting household welfare
+        and item effects together within each market-period. For the old
+        common-intercept fit use w_estimator='legacy'. Only that fit uses
+        w_solver ('lsqr' or 'closed_form'). Unmarked saved estimates and
+        externally supplied w retain the legacy variance convention.
         """
 
         for k in self.__slots__:
@@ -2697,7 +2775,22 @@ class Regression:
         attrs['w_solver'] = w_solver
 
         if self.attrs is None:
-            self.attrs=attrs
+            self.attrs = attrs
+            if w_estimator is None and self.w is None and self.e3 is None:
+                w_estimator = 'joint'
+        marker = getattr(self.e3,'attrs',{}).get('w_estimator')
+        if w_estimator is None:
+            w_estimator = self.attrs.get('w_estimator',marker or 'legacy')
+        if w_estimator not in ('joint','legacy'):
+            raise ValueError("w_estimator must be 'joint' or 'legacy'.")
+        if w_solver not in ('lsqr','closed_form'):
+            raise ValueError("w_solver must be 'lsqr' or 'closed_form'.")
+        if marker is not None and marker!=w_estimator:
+            raise ValueError("The residuals and w_estimator describe different fits.")
+        if self.e3 is not None and marker is None and w_estimator=='joint':
+            self.e3 = self.e3.copy(deep=False)
+            self.e3.attrs['w_estimator'] = w_estimator
+        self.attrs['w_estimator'] = w_estimator
 
         if 'y' in kwargs.keys() and 'd' in kwargs.keys():
             self.y,self.d,diagnostics = prepare_data(
@@ -2817,9 +2910,9 @@ class Regression:
     def w_se(self,cov='good'):
         """Compute standard errors of estimated ws.
 
-        This is the error that comes from the household's own goods.  The
-        error of its market-period's intercept, which the households of a
-        market-period share, is not in it; ``level_var`` has both.
+        This is the error that comes from the household's own goods.
+        For the full variance including the fitted market and item
+        effects, use level_var(r.e3, r.beta).
 
         - cov :: Per-good error-variance estimator passed to ``w_var``; one
           of 'good' (the default), 'hc0', 'hc1', 'hc2', 'hc3',
@@ -2847,7 +2940,8 @@ class Regression:
     def w_cov(self,min_goods=2):
         """Factored sampling covariance of the welfare weights (see w_cov).
 
-        Homoskedastic, beta treated as known.  Returns a WCov exposing
+        Homoskedastic, beta treated as known. Returns JointWCov for joint
+        fits or WCov for legacy fits. Both expose
         ``.var()``, ``.matvec(x)`` and ``.todense((t,m))``; the dense
         N_w x N_w matrix is never formed.  Use this (rather than bootstrapping
         the whole pipeline) to propagate w-uncertainty into downstream
@@ -2900,12 +2994,19 @@ class Regression:
 
         gamma_d = self.get_gamma_d(verbose=verbose,Mpd=False)
 
-        y0 = (Mpi(self.y - gamma_d)).dropna()
-
         b = self.get_beta(verbose=verbose)
-
-        # Fits pickled before w_solver existed have no such entry.
-        w,Ar,Ar_se,e3 = estimate_w(y0,b,verbose=verbose,solver=self.attrs.get('w_solver','lsqr'))
+        if self.attrs.get('w_estimator','legacy') == 'joint':
+            from .joint import JointW
+            fit = JointW((self.y - gamma_d).dropna(),b)
+            if fit.w.isna().any():
+                raise ValueError("Welfare levels require varying loadings in each market-period. "
+                                 "For centered welfare use JointW.from_regression(r).q.")
+            w,Ar,Ar_se,e3 = fit.w,fit.Ar,fit.Ar_se,fit.resid
+            self.pi = fit.pi
+            self.e4 = e3.sort_index()
+        else:
+            y0 = Mpi(self.y - gamma_d).dropna()
+            w,Ar,Ar_se,e3 = estimate_w(y0,b,verbose=verbose,solver=self.attrs.get('w_solver','lsqr'))
 
         self.w = w
         if self.Ar is None: self.Ar = Ar
@@ -3010,21 +3111,26 @@ class Regression:
         design['Constant'] = 1.
         expected = design[gamma.columns] @ gamma.T
 
-        # Recover the intercept in the existing joint fit, including its
-        # Mpi centering. Ar is a post-fit summary, not this intercept (ledger 4).
-        train_index = self.y.index
-        bw = (self.w.reindex(train_index.droplevel('j')).to_numpy() *
-              beta.reindex(train_index.get_level_values('j')).to_numpy())
-        training_residual = self.y - self.gamma_d.reindex(train_index) - bw
-        offset = training_residual.groupby(['t','m'],observed=True).mean()
-
         n_observed = Y.count(axis=1).reindex(cells,fill_value=0)
         Y = Y.reindex(index=cells,columns=beta.index)
         market = cells.droplevel('i')
-        fitted_offset = pd.Series(offset.reindex(market).to_numpy(),index=cells)
         residual = Y - expected.reindex(cells)
+        if self.attrs.get('w_estimator','legacy') == 'joint':
+            offset = self.pi
+            item = self.Ar.unstack('j').reindex(index=market,columns=beta.index)
+            item.index = cells
+            residual = residual - item
+            observed = Y.notna() & item.notna()
+        else:
+            # Recover the common intercept, including Mpi centering.
+            train_index = self.y.index
+            bw = (self.w.reindex(train_index.droplevel('j')).to_numpy() *
+                  beta.reindex(train_index.get_level_values('j')).to_numpy())
+            training_residual = self.y - self.gamma_d.reindex(train_index) - bw
+            offset = training_residual.groupby(['t','m'],observed=True).mean()
+            observed = Y.notna()
+        fitted_offset = pd.Series(offset.reindex(market).to_numpy(),index=cells)
         residual = residual.sub(fitted_offset,axis=0)
-        observed = Y.notna()
         n_goods = observed.sum(axis=1)
         sum_beta2 = observed.mul(beta**2,axis=1).sum(axis=1)
         numerator = residual.mul(beta,axis=1).sum(axis=1,min_count=1)
@@ -3089,6 +3195,9 @@ class Regression:
         gamma_d = self.get_gamma_d(verbose=verbose)
 
         w = self.get_w(verbose=verbose)
+        if self.pi is not None:  # JointW also fitted the price index.
+            self._set_pi_se()
+            return self.pi
 
         Ar = self.get_Ar(verbose=verbose)
 
@@ -3187,8 +3296,8 @@ class Regression:
         component within the good; with every good observed and a constant
         as the only characteristic all of them are one.  With goods missing
         the coefficient on ``bw`` departs from one through sampling error,
-        through error variances that differ across goods, and through
-        period-good effects, which the w-stage does not allow for.
+        through error variances that differ across goods, and, for the
+        legacy estimator, through omitted period-good effects.
 
         Nothing is changed.  ``rectify=True`` used to rescale beta, A(r), pi
         and gamma by these coefficients; it has been removed.  The
@@ -3432,7 +3541,7 @@ naive ratio.
 
         if self.e3 is None: self.get_w()
 
-        return _WStage(self.e3,beta)
+        return _WStage(self.e3,beta,self.attrs.get('w_estimator','legacy'))
 
     def pi_var(self,cov='good',centered=True,persistent=True):
         """Sampling variance of the price index pi (see pi_var).
@@ -3519,6 +3628,8 @@ naive ratio.
         Supply the discount factor separately.  See ``cfe.sdf.SDF`` for
         the within component.
         'posterior' assumes the log SDF is normal within market-periods.
+        Its treatment of the fitted effects as shared errors is approximate
+        when households report different baskets.
         It is for predicting a household's SDF, not for an Euler equation,
         and it is fragile: in a simulation with heavy-tailed changes in w
         (excess kurtosis 1.5) its root-mean-square error was half again
@@ -3529,6 +3640,8 @@ naive ratio.
         Series indexed (i,t,m), dated at the later period.
         """
         x = self.log_sdf(k=k,lag=lag,nominal=nominal)
+        if estimator=='naive':
+            return antilog(x,0.,estimator).rename('sdf')
         P = self.sdf_var(k=k,lag=lag,nominal=nominal,cov=cov,persistent=persistent,parts=True)
         return _ratio(x,P,estimator)
 
@@ -3574,22 +3687,8 @@ It's possible to estimate =w= without first estimating \beta, etc. or using fact
             stacklevel=2
         )
 
-        lhs = self.y
-        # 1. Estimate gamma
-        gamma_d,gamma = Ed(lhs,self.d,method=self.attrs['method'])
-
-        MpMdy,Md,MpMd,d = estimate_MpMdy(lhs,self.d,self.attrs['K'])
-
-        # 2. Estimate beta
-        b = estimate_beta(MpMdy,verbose=verbose,return_se=False,heteroskedastic=heteroskedastic).squeeze()
-
-        # 3. Estimate w
-        y0 = (Mpi(self.y - gamma_d)).dropna()
-
-        w,Ar,Ar_se,e3 = estimate_w(y0,b,verbose=verbose)
-        # 4. Estimate Ar
-        # 5. Estimate pi
-        # 6. Estimate standard errors
+        self.get_beta(verbose=verbose,heteroskedastic=heteroskedastic)
+        self.get_pi(verbose=verbose)
 #+end_src
 
 
@@ -3850,7 +3949,7 @@ def read_pickle(fn,cache_dir=None):
 * Household ratios in =cfe.sdf=
 
 The =SDF= object holds the fitted regression, component, lag and covariance choices fixed while \(k\) varies.
-With a fitted =Regression= named =r= and complete reporting of the fitted goods, use
+With a fitted =Regression= named =r=, use
 
 #+begin_src python :tangle no
 from cfe.sdf import SDF
@@ -3866,6 +3965,10 @@ The within ratio omits the common change and the discount factor.
 To restore a level for an Euler equation the application must supply the corresponding change in the chosen units, with its sampling error and covariance.
 When the roster changes, the fitted market effects can change differently from the raw means.
 The =real= and =nominal= components reproduce the corresponding =Regression= calls.
+In a joint fit, households can report different sets of goods.
+Connected support and variation in the fitted loadings are required in each market-period.
+Condition on the reported baskets and assume the report errors have mean zero given the design.
+No correction for selection into reporting is made.
 The nominal component uses the fitted \(\hat\pi\), which need not be the appropriate deflator under relative price changes.
 
 ** A household that misses a wave
@@ -3917,6 +4020,10 @@ The sampling variance given \(\beta\) is
 \[
    k^2\left(D_i V D_i^\top + q^\top V q - 2 D_i V q\right).
 \]
+For the joint fit with incomplete reports, use the full joint welfare covariance in place of the own covariance.
+A shift in all reports of one item changes the origin of welfare by a constant in each market-period, so the projection removes the effect of centering on good means.
+Item estimation errors can still affect different households differently.
+Legacy fits continue to require complete reporting for this calculation.
 Even the variance for adjacent waves can involve every lag.
 If the estimated lag covariances give a negative variance beyond roundoff, =log_var= warns and leaves that pair missing.
 The calculation uses the error assumptions of =sdf_var= and treats the roster as given.
@@ -3985,9 +4092,15 @@ class _Within:
         r,p = self.rows,self.p
         if len(r):
             order = W.index.get_indexer(self.index)
-            V = _own_covariance(W,cov,persistent)[order,:][:,order]
-            v = V.diagonal()
-            own = v[r] + v[p] - 2*np.asarray(V[r,p]).ravel()
+            if W.joint is None or W.obs.all():
+                # With identical baskets F is constant within a market.
+                V = _own_covariance(W,cov,persistent)[order,:][:,order]
+                v = V.diagonal()
+                own = v[r] + v[p] - 2*np.asarray(V[r,p]).ravel()
+                matvec = V.dot
+            else:
+                own,matvec = W.joint.within(W,order,r,p,cov,persistent)
+                v = abs(own)
             # One solve per distinct transition, shared by all its pairs.
             groups = pd.Series(np.arange(len(r))).groupby([self.tm[r],self.tm[p]])
             for (t,s),group in groups:
@@ -3995,7 +4108,7 @@ class _Within:
                 d = np.zeros(len(self.free))
                 d[t],d[s] = 1.,-1.
                 q = self._demean(self._effects(d)[self.tm])
-                Vq = V @ q
+                Vq = matvec(q)
                 out[r[j]] = own[j] + q @ Vq - 2*(Vq[r[j]] - Vq[p[j]])
 
             # Pairwise bounds on gamma need not give a PSD matrix across lags.
@@ -4028,7 +4141,8 @@ class SDF:
         also subtracts the change in the fitted pi, assuming that deflator
         is appropriate.  'within' differences residuals after removing
         household and market-period effects from levels on the full roster.
-        It requires complete goods reporting and omits the common component.
+        It omits the common component. Legacy fits require complete
+        goods reporting. Joint fits allow different reported baskets.
     lag : int
         Positive number of waves on the panel calendar.
     cov : {'good','hc2'}
@@ -4073,8 +4187,8 @@ class SDF:
             if (len(W.index)!=len(w) or not W.index.is_unique
                     or (W.index.get_indexer(w.index)<0).any()):
                 raise ValueError("w and w-stage residuals must cover the same cells.")
-            if not W.ok.all() or not W.obs.all():
-                raise ValueError("within requires complete reporting of at least two fitted goods.")
+            if W.joint is None and (not W.ok.all() or not W.obs.all()):
+                raise ValueError("Legacy within requires complete reporting of at least two fitted goods.")
         return _Within(w,self.lag)
 
     @cached_property
@@ -4108,7 +4222,9 @@ class SDF:
         'unbiased' subtracts half the estimated variance on the log scale,
         'flat' adds it and 'naive' omits it.  The posterior prediction for
         real and nominal ratios assumes shared intercept errors within a
-        market-period.  The within projection changes that dependence.
+        market-period. This is approximate when baskets differ and the
+        item effects enter each score with different weights. The within
+        projection changes that dependence.
         """
         if self.component=='within' and estimator=='posterior':
             raise ValueError("posterior is unavailable for the within projection.")
@@ -4527,6 +4643,7 @@ class _State:
             raise NotImplementedError("Not for a fit with K-means controls: the d it keeps is the "
                                       "classification, and each sample would need its own.")
         self.settings = {k:attrs[k] for k in _SETTINGS if attrs.get(k) is not None}
+        self.settings['w_estimator'] = attrs.get('w_estimator','legacy')
         self.settings['w_solver'] = w_solver or attrs.get('w_solver') or 'lsqr'
         self.settings['compute_se'] = False        # no bootstrap of beta inside each draw
 
@@ -4678,8 +4795,8 @@ def bootstrap(r,resampler,draws=200,seed=0,statistic=None,workers=1,counts=True,
         random number generator.  They are stored in the smallest unsigned
         integers that hold them: ``.astype(int)`` before any arithmetic.
     w_solver : str
-        The solver for w in the draws.  ``'closed_form'`` gives the same w as
-        the default of ``Regression`` and is much faster.
+        Numerical solver for legacy fits only. Draws use the same welfare
+        estimator as the original regression.
     max_redraws : int
         The most samples that may be drawn again for one draw, because they
         fit other goods than ``r`` or cannot be fitted, before giving up.
@@ -6848,7 +6965,7 @@ if __name__ == '__main__':
     test_refuses_a_fit_it_cannot_reproduce()
 #+end_src
 
-* Experimental joint fit of welfare and item effects
+* Joint fit of welfare and item effects
 In a market-period, let \(B_{ij}=\beta_j\) on reports and zero elsewhere, and
 let \(D\) be diagonal with \(D_{ii}=\sum_j B_{ij}^2\).
 Project each household's reported expenditures on its loadings to get \(u\).
@@ -6865,7 +6982,11 @@ This normalization uses the fitted item effects since the households reporting e
 With constant loadings only the centered scores are returned.
 
 Given a fitted =r=, use =JointW.from_regression(r)= to hold its controls and loadings fixed.
-The fit is separate from =r.w= and its standard errors.
+This is the default fit for new regressions.
+Use =Regression(y=y, d=d, w_estimator='legacy')= to recover the common-intercept estimate.
+The two choices of =w_solver= refer to this legacy fit.
+Old saved regressions retain the estimator that produced their scores.
+The low-level =estimate_w= still takes market-demeaned data and implements the legacy fit.
 For a small example, from the CFEDemands root after tangling run
 
 #+begin_src sh :tangle no
@@ -6888,8 +7009,34 @@ Expect =[0.0, 0.0, 0.0] 2= and =0.0=.
 The two households reporting different baskets have identical welfare in this noise-free example.
 With survey data a zero residual variance deserves investigation.
 
+For the corresponding two-wave SDF, run the following from the CFEDemands root after tangling.
+All three households have constant welfare.
+The first two households report different baskets and the third reports all three goods.
+Take the controls as known and identically zero.
+
+#+begin_src sh :tangle no
+poetry run python - <<'PY'
+import numpy as np
+import pandas as pd
+from cfe import Regression
+from cfe.sdf import SDF
+
+cells = pd.MultiIndex.from_product([range(3),[0,1],['M']],names=['i','t','m'])
+b = pd.Series([1.,2.,1.],index=pd.Index(range(3),name='j'))
+Y = pd.DataFrame(np.outer(cells.get_level_values('t'),[1.,0.,-1.]),
+                 index=cells,columns=b.index)
+Y.iloc[:2,2] = Y.iloc[2:4,0] = np.nan
+y = Y.stack().dropna()
+r = Regression(y=y,beta=b,gamma_d=0*y)
+print(r.attrs['w_estimator'],SDF(r,'within').ratio().dropna().round(8).tolist())
+PY
+#+end_src
+
+Expect =joint [1.0, 1.0, 1.0]=.
+The relative item shock does not affect the estimated within ratios.
+
 #+begin_src python :tangle ../cfe/joint.py
-"""Experimental joint welfare and item fit, conditional on controls and beta.
+"""Joint welfare and item fit, conditional on controls and beta.
 
 See the CFEDemands_agent estimating-w ledger (2026-12-13), sections 2-5.
 """
@@ -6936,10 +7083,15 @@ class _Market:
             c = c - shift*b
             self.pi = np.average(c, weights=n)
             self.Ar = c - self.pi
+            self.price = n / n.sum() - np.average(b, weights=n)*self.slope
+            # The normalized item deviations are L c, with Var(c) = sigma^2 K.
+            L = np.eye(len(b)) - np.outer(b,self.slope) - self.price
+            self.Ar_var = np.maximum(((L @ K)*L).sum(axis=1),0.)
         else:
             self.w = np.full_like(w, np.nan)
             self.pi = np.nan
             self.Ar = np.full_like(c, np.nan)
+            self.Ar_var = np.full_like(c, np.nan)
         self.df = len(y) - len(d) - len(n) + 1
         self.i, self.j, self.a = i, j, a
         self.A, self.B, self.K = A, B, K
@@ -6968,7 +7120,8 @@ class JointW:
     enough to separate levels, w, pi and Ar are missing for that market-period.
 
     Inference treats the reporting pattern, controls and beta as fixed.
-    The covariance of the input errors must be specified explicitly.
+    Supply the report covariance explicitly to covariance(). Ar_se uses
+    pooled iid errors with the joint residual degrees of freedom.
     """
 
     @classmethod
@@ -6992,7 +7145,9 @@ class JointW:
         self.q = pd.Series(index=cells, dtype=float, name='q')
         self.pi = pd.Series(index=items.droplevel('j').unique(), dtype=float, name='pi')
         self.Ar = pd.Series(index=items, dtype=float, name='Ar')
+        self.Ar_se = pd.Series(index=items, dtype=float, name='Ar_se')
         self.resid = pd.Series(index=y.index, dtype=float, name='resid')
+        self.resid.attrs['w_estimator'] = 'joint'
         self.df_resid = 0
         self._blocks = []
         for tm, rows in y.groupby(level=['t','m'], observed=True, sort=False).indices.items():
@@ -7003,15 +7158,21 @@ class JointW:
             b = beta.reindex(jx.get_level_values(2)).to_numpy(float)
             if not np.isfinite(b).all() or (b == 0).any():
                 raise ValueError("Each observed good needs a finite nonzero loading.")
-            block = _Market(i, j, b, part.to_numpy(float))
+            try:
+                block = _Market(i, j, b, part.to_numpy(float))
+            except ValueError as error:
+                raise ValueError(f"Market-period {tm}: {error}") from error
             pos = cells.get_indexer(ix)
             self.w.iloc[pos] = block.w
             self.q.iloc[pos] = block.q
             self.pi.loc[tm] = block.pi
             self.Ar.iloc[items.get_indexer(jx)] = block.Ar
+            self.Ar_se.iloc[items.get_indexer(jx)] = np.sqrt(block.Ar_var)
             self.resid.iloc[rows] = block.resid
             self.df_resid += block.df
             self._blocks.append((pos, rows, block))
+        self.sigma2 = (self.resid @ self.resid / self.df_resid if self.df_resid else np.nan)
+        self.Ar_se *= np.sqrt(self.sigma2)
 
     def weights(self, contrasts, *, centered=False):
         """Report weights for linear combinations of w (q if centered).
@@ -7050,7 +7211,7 @@ class JointW:
         if isinstance(omega, str) and omega == 'iid':
             if self.df_resid <= 0:
                 raise ValueError("No residual degrees of freedom for iid variance.")
-            V = (W.T @ W) * (self.resid @ self.resid / self.df_resid)
+            V = (W.T @ W) * self.sigma2
         else:
             if isinstance(omega, pd.DataFrame):
                 if (not omega.index.is_unique or not omega.columns.is_unique
@@ -7071,6 +7232,211 @@ class JointW:
                 if vals[0] < 0:
                     V = (vecs*np.maximum(vals, 0.)) @ vecs.T
         return pd.DataFrame(V, index=L.columns, columns=L.columns)
+#+end_src
+
+
+** Propagating the joint fit
+
+Write \(u=O\epsilon\) for the household projection of the report errors, \(R\epsilon\) for the absorbed item totals and \(K=H^+\).
+Let \(z\) be the slope weights in the reporter-count regression and \(p\) the intercept weights.
+The errors in welfare and the price index are
+\[
+  O\epsilon + F K R\epsilon,\qquad p^\top K R\epsilon,\qquad
+  F={\bf 1}z^\top-D^{-1}B.
+\]
+Under independent errors of equal variance the two terms of the welfare error are orthogonal and \(RR^\top=H\).
+With unequal variances or serial correlation we need their covariance too.
+For a household change, take differences of these rows.
+For an average change, average the rows before computing the variance.
+Removing estimated good means requires subtracting the mean coefficient on each good over all its reports.
+The code keeps the maps factored so the computation never requires a square matrix of household pairs.
+
+These propagation formulas condition on $\beta$ and the report pattern.
+They account for subtracting a sample mean per good and approximate the effect of more general fitted controls.
+The pooled =good= estimator fits the household projection moments after adjusting the residuals for the additional leverage of the item effects.
+The adjustment matches the variance under iid errors.
+With unequal error variances or persistence, the moment equations are approximate.
+=hc2= uses the full leverage of each report and requires residual variation for each one.
+The =within= projection uses the entire fitted roster, including households reporting just one good when using pooled covariances.
+As before, real and nominal variance estimates require two goods at both endpoints.
+
+The =e3= residuals of a joint fit carry =w_estimator= in their pandas attributes.
+Call the regression methods or pass the original residuals to the variance functions.
+Unmarked residuals are interpreted as coming from the legacy fit.
+
+#+begin_src python :tangle ../cfe/joint.py
+def _dot_rows(x,y):
+    return np.asarray(x.multiply(y).sum(axis=1)).ravel()
+
+
+class _JointMap:
+    """Sparse maps from reports to the joint estimates (joint-default ledger, section 5)."""
+
+    def __init__(self,W):
+        i,j = np.nonzero(W.obs)
+        self.i,self.j = i,j
+        self.report = np.full(W.obs.shape,-1,dtype=int)
+        self.report[i,j] = np.arange(len(i))
+        self.G = sparse.csr_matrix((np.ones(len(i)),(np.arange(len(i)),j)),
+                                   shape=(len(i),len(W.b)))
+        self.O = sparse.csr_matrix((W.a[i,j],(i,np.arange(len(i)))),
+                                   shape=(len(W.index),len(i)))
+        self.leverage = np.zeros_like(W.a)
+        # Reconstruct the geometry from the residual mask, even for a saved fit.
+        # Reuse _Market's rank checks and normalization in local item order.
+        cells, reports, R, F, K, P = [], [], [], [], [], []
+        df = 0
+        for g in range(len(W.markets)):
+            ix = np.flatnonzero(W.tm==g)
+            row,col = np.nonzero(W.obs[ix])
+            goods,local = np.unique(col,return_inverse=True)
+            rr = self.report[ix[row],col]
+            b = W.b[goods]
+            if not np.isfinite(b).all() or (b==0).any():
+                raise ValueError("Each observed good needs a finite nonzero loading.")
+            block = _Market(row,local,b,W.e[ix[row],col])
+            if block.slope is None:
+                raise ValueError("Welfare levels require varying loadings.")
+            # Each column of R is the item indicator less B' times its own weight.
+            item = sparse.csr_matrix((np.ones(len(rr)),(local,np.arange(len(rr)))))
+            own = sparse.csr_matrix((block.a,(row,np.arange(len(rr)))))
+            residual = item - block.B.T @ own
+            R.append(residual)
+            F.append(block.slope - block.A.toarray())
+            K.append(block.K)
+            P.append(block.price[None,:])
+            cells.append(ix)
+            reports.append(rr)
+            df += block.df
+            # diag(R' K R) without a dense goods by reports array.
+            AK = block.A @ block.K
+            self.leverage[ix[row],col] = (W.h[ix[row],col] + block.K.diagonal()[local]
+                - 2*b[local]*AK[row,local] + b[local]**2*_dot_rows(block.A,AK)[row])
+        self.sigma2 = (W.e**2).sum()/df if df else np.nan
+        self.R = sparse.block_diag(R,format='csr')[:,np.argsort(np.concatenate(reports))]
+        self.F = sparse.block_diag(F,format='csr')[np.argsort(np.concatenate(cells))]
+        K = sparse.block_diag(K,format='csr')
+        self.T = self.F @ K
+        self.P = sparse.block_diag(P,format='csr') @ K
+
+    def omega(self,W,cov,persistent):
+        """Covariances of reports from the same household on the same good."""
+        i,j = self.i,self.j
+        if cov=='homoskedastic':
+            return sparse.eye(len(i),format='csr')*self.sigma2
+        if cov not in ('good','hc2'):
+            raise ValueError("cov must be 'good' or 'hc2'.")
+        if cov=='hc2' and not np.isfinite(W.z[i,j]).all():
+            raise ValueError("Joint HC2 needs residual variation for every report. Use cov='good'.")
+        diag = W.gamma(0)[j] if cov=='good' else W.z[i,j]**2
+        V = sparse.diags(diag,format='csr')
+        if persistent:
+            for lag in range(1,W.periods):
+                rows,prev = W.pairs(lag,usable=False)
+                r,g = np.nonzero(W.obs[rows] & W.obs[prev])
+                a,b = rows[r],prev[r]
+                v = W.gamma(lag)[g] if cov=='good' else W.z[a,g]*W.z[b,g]
+                lower = sparse.csr_matrix((v,(self.report[a,g],self.report[b,g])),shape=V.shape)
+                V = V + lower + lower.T
+        return V
+
+    def parts(self,O,T,V,centered=True):
+        """Diagonal of (O + T R) V (O + T R)' and the good-mean correction."""
+        OV = O @ V
+        own = _dot_rows(OV,O)
+        common = _dot_rows(T @ (self.R @ V @ self.R.T),T)
+        cross = 2*_dot_rows(OV @ self.R.T,T)
+        center = np.zeros_like(own)
+        if centered:
+            G = self.G
+            means = G @ sparse.diags(1./np.maximum(1,np.asarray(G.sum(axis=0)).ravel()))
+            C = O @ G + T @ (self.R @ G)
+            L = V @ means
+            center = _dot_rows(C @ (means.T @ L) - 2*(O @ L + T @ (self.R @ L)),C)
+        parts = np.column_stack([own,common,cross,center])
+        if centered:
+            # Estimated covariances at different lags need not be jointly PSD.
+            # Let _Within apply this check after the FWL projection instead.
+            total = parts.sum(axis=1)
+            bad = total < -1e-12*np.maximum(1.,abs(parts).sum(axis=1))
+            if bad.any():
+                import warnings
+                warnings.warn("Negative joint variance from estimated lag covariances. "
+                              "Returning NaN for affected estimates.",stacklevel=3)
+                parts[bad,3] = np.nan
+            parts[:,3] -= np.minimum(total,0.)
+        return parts
+
+    def pi_var(self,W,cov,centered,persistent):
+        O = sparse.csr_matrix((len(W.markets),len(self.i)))
+        v = self.parts(O,self.P,self.omega(W,cov,centered and persistent),centered)
+        return pd.Series(v.sum(axis=1),index=W.markets,name='pi_var')
+
+    def level_var(self,W,power,cov):
+        v = self.parts(self.O,self.T,self.omega(W,cov,True)).sum(axis=1)
+        return pd.Series(power**2*v,index=W.index,name='level_var').where(W.ok)
+
+    def sdf_var(self,W,k,lag,nominal,cov,persistent,parts=False,mean=False):
+        rows,p = W.pairs(lag)
+        O = k*(self.O[p] - self.O[rows])
+        T = k*(self.T[p] - self.T[rows])
+        if nominal:
+            T += self.P[W.tm[p]] - self.P[W.tm[rows]]
+        if mean:
+            groups = W.tm[rows]
+            counts = np.bincount(groups,minlength=len(W.markets))
+            avg = sparse.csr_matrix((1./counts[groups],(groups,np.arange(len(rows)))),
+                                    shape=(len(counts),len(rows)))
+            v = self.parts(avg @ O,avg @ T,self.omega(W,cov,persistent)).sum(axis=1)
+            return pd.Series(v,index=W.markets,name='sdf_mean_var').where(counts>0)
+        out = np.full((len(W.index),4),np.nan)
+        out[rows] = self.parts(O,T,self.omega(W,cov,persistent))
+        if parts:
+            return pd.DataFrame(out,index=W.index,columns=['own','common','cross','centering'])
+        return pd.Series(out.sum(axis=1),index=W.index,name='sdf_var')
+
+    def within(self,W,order,r,p,cov,persistent):
+        """Unprojected differences and action of V_w for the FWL correction.
+
+        A shift of all reports of one good shifts welfare by a constant
+        within each market-period. FWL removes it, so skip global centering.
+        """
+        O,T = self.O[order],self.T[order]
+        V = self.omega(W,cov,persistent)
+        v = self.parts(O[r]-O[p],T[r]-T[p],V,centered=False).sum(axis=1)
+
+        def matvec(q):
+            u = V @ (O.T @ q + self.R.T @ (T.T @ q))
+            return O @ u + T @ (self.R @ u)
+
+        return v,matvec
+
+
+class JointWCov:
+    """Factored iid covariance of welfare given controls, loadings and reports."""
+
+    def __init__(self,W,min_goods):
+        J = W.joint
+        self.sigma2 = J.sigma2
+        self.D = pd.Series(self.sigma2*_dot_rows(J.O,J.O),index=W.index)
+        self.D = self.D.where(W.obs.sum(axis=1)>=min_goods)
+        self._T,self._F = J.T,J.F
+
+    def var(self):
+        return self.D + self.sigma2*_dot_rows(self._T,self._F)
+
+    def matvec(self,x):
+        x = x.reindex(self.D.index)
+        v = self._T @ (self._F.T @ x.where(self.D.notna(),0.).to_numpy())
+        return self.D*x + self.sigma2*v
+
+    def todense(self,tm):
+        idx = self.D.xs(tm,level=['t','m'],drop_level=False).index
+        pos = self.D.index.get_indexer(idx)
+        v = np.diag(self.D.iloc[pos]) + self.sigma2*(self._T[pos] @ self._F[pos].T).toarray()
+        missing = self.D.iloc[pos].isna().to_numpy()
+        v[missing,:] = v[:,missing] = np.nan
+        return pd.DataFrame(v,index=idx,columns=idx)
 #+end_src
 
 ** Tests of the joint fit
@@ -7241,4 +7607,242 @@ def test_joint_disconnected_after_many_reports():
     ix = pd.MultiIndex.from_arrays([i, i*0, i*0, j], names=['i','t','m','j'])
     with pytest.raises(ValueError, match='Disconnected'):
         JointW(pd.Series(1., index=ix), pd.Series([1.,2.,1.,2.]))
+#+end_src
+
+** Checking the default and its SDFs
+#+begin_src python :tangle ../cfe/test/test_joint.py
+def _ragged():
+    # One gap, one mover, and one item absent from a whole market-period.
+    b = pd.Series([.6,1.,1.4,2.],index=pd.Index(list('abcd'),name='j'))
+    ix = [(i,t,'A' if i<4 or (i==4 and t==2) else 'B',g)
+          for i in range(9) for t in range(3) if (i,t)!=(0,1)
+          for j,g in enumerate(b.index) if (i+2*t+j)%4
+          and not (t==0 and i>=4 and j==3)]
+    idx = pd.MultiIndex.from_tuples(ix,names=['i','t','m','j'])
+    y = pd.Series(np.random.default_rng(17).normal(size=len(ix)),index=idx)
+    return y.sample(frac=1,random_state=13),b
+
+
+def _reference(y,b):
+    """Fit all report indicators by dense least squares with one pinned item per block."""
+    ix = y.index
+    cells = ix.droplevel('j').unique().sort_values()
+    markets = cells.droplevel('i').unique().sort_values()
+    C = np.eye(len(cells))[cells.get_indexer(ix.droplevel('j'))]
+    g = markets.get_indexer(ix.droplevel(['i','j']))
+    j = b.index.get_indexer(ix.get_level_values('j'))
+    J = np.eye(len(b))[j]
+    x = C*b.to_numpy()[j,None]
+    blocks = []
+    for h in range(len(markets)):
+        items = J*(g==h)[:,None]
+        items = items[:,items.any(axis=0)]
+        blocks.append(items)
+        x = np.column_stack((x,items[:,1:]))
+    L = np.linalg.pinv(x)
+    W = L[:len(cells)].copy()
+    pos = len(cells)
+    P,A = [],[]
+    for tm,items in zip(markets,blocks):
+        counts = items.sum(axis=0)
+        stop = pos+len(counts)-1
+        c = np.vstack((np.zeros(len(ix)),L[pos:stop]))
+        Z = np.column_stack((np.ones(len(counts)),b.to_numpy()[:len(counts)]))
+        weights = np.sqrt(counts)[:,None]
+        coef = np.linalg.lstsq(Z*weights,c*weights,rcond=None)[0]
+        P.append(coef[0])
+        A.extend(c-Z @ coef)
+        W[cells.droplevel('i')==tm] += coef[1]
+        pos = stop
+    return W,np.array(P),np.array(A),np.eye(len(ix))-J @ np.linalg.pinv(J),x @ L
+
+
+@pytest.mark.parametrize('cov,persistent',[('good',True),('good',False),('hc2',True)])
+def test_joint_sdf_dense(cov,persistent):
+    from cfe.sdf import SDF,sdf_var
+    from cfe.regression import level_var
+    y,b = _ragged()
+    gd = y.groupby('j').transform('mean')
+    r = Regression(y=y,beta=b,gamma_d=gd)
+    assert r.attrs['w_estimator']=='joint'
+    r.get_pi()
+    W,P,A,M,H = _reference(y,b)
+    ix = r.w.index
+    n = len(ix)
+    h,t,j = (y.index.get_level_values(l).to_numpy() for l in ['i','t','j'])
+    good = b.index.get_indexer(j)
+    k = 1.3
+    np.testing.assert_allclose(r.w,W @ M @ y,atol=1e-11)
+    np.testing.assert_allclose(r.pi,P @ M @ y,atol=1e-11)
+    np.testing.assert_allclose(r.Ar,A @ M @ y,atol=1e-11)
+    np.testing.assert_allclose(r.e3.reindex(y.index),(np.eye(len(y))-H) @ M @ y,atol=1e-11)
+    np.testing.assert_allclose(r.e4.reindex(y.index),r.e3.reindex(y.index),atol=1e-11)
+
+    # Conditional iid covariance includes the item fit and its degrees of freedom.
+    s2 = r.e3 @ r.e3 / (len(y)-np.trace(H))
+    V = s2*W @ W.T
+    op = r.w_cov()
+    np.testing.assert_allclose(op.var(),np.diag(V),atol=1e-11)
+    np.testing.assert_allclose(op.matvec(r.w.iloc[::-1]),V @ r.w,atol=1e-11)
+    for tm in r.pi.index:
+        take = ix.droplevel('i')==tm
+        np.testing.assert_allclose(op.todense(tm),V[take][:,take],atol=1e-11)
+    np.testing.assert_allclose(r.Ar_se**2,s2*np.diag(A @ A.T),atol=1e-11)
+    np.testing.assert_allclose(r.pi_var('homoskedastic',False),s2*np.diag(P @ P.T),atol=1e-11)
+
+    stage = r._wstage()
+    if cov=='good':
+        moments = np.array([stage.gamma(l) for l in range(3)])
+        omega = moments[abs(t[:,None]-t),good]
+    else:
+        z = r.e3.reindex(y.index).to_numpy()/np.sqrt(1-H.diagonal())
+        omega = np.outer(z,z)
+    omega *= (h[:,None]==h) & (j[:,None]==j)
+    if not persistent:
+        omega *= t[:,None]==t
+    def variance(L):
+        X = L @ M
+        return np.diag(X @ omega @ X.T)
+    np.testing.assert_allclose(r.pi_var(cov,True,persistent),variance(P),atol=1e-10)
+    if persistent:
+        np.testing.assert_allclose(level_var(r.e3,b,cov=cov),variance(W),atol=1e-10)
+
+    homes = ix.get_level_values('i')
+    time = ix.get_level_values('t')
+    Z = np.eye(len(P))[r.pi.index.get_indexer(ix.droplevel('i'))]
+    X = np.column_stack((pd.get_dummies(homes,dtype=float),Z))
+    fwl = np.eye(n) - X @ np.linalg.pinv(X)
+    for lag in (1,2):
+        matches = (homes.to_numpy()[:,None]==homes.to_numpy()) & (
+            time.to_numpy()[:,None]-time.to_numpy()==lag)
+        rows,prev = np.nonzero(matches)
+        D = np.eye(n)[prev]-np.eye(n)[rows]
+        for component,B in [('real',k*W),('nominal',k*W+Z @ P),('within',k*fwl @ W)]:
+            m = SDF(r,component,lag,cov,persistent)
+            log = D @ B @ M @ y
+            v = variance(D @ B)
+            assert m.log_var(k).notna().sum()==len(rows)
+            np.testing.assert_allclose(m.log(k).iloc[rows],log,atol=1e-10)
+            np.testing.assert_allclose(m.log_var(k).iloc[rows],v,atol=1e-10)
+            np.testing.assert_allclose(m.ratio(k).iloc[rows],np.exp(log-v/2),atol=1e-10)
+            if component=='within':
+                continue
+            nominal = component=='nominal'
+            args = (k,lag,nominal,cov,persistent)
+            np.testing.assert_allclose(sdf_var(r.e3,b,*args).iloc[rows],v,atol=1e-10)
+            parts = r.sdf_var(*args,parts=True).iloc[rows]
+            np.testing.assert_allclose(parts.sum(axis=1),v,atol=1e-10)
+            np.testing.assert_allclose(parts.iloc[:,:3].sum(axis=1),
+                                       np.diag(D @ B @ omega @ B.T @ D.T),atol=1e-10)
+            mean = Z[rows].T
+            have = mean.sum(axis=1)>0
+            avg = mean[have]/mean[have].sum(axis=1,keepdims=True)
+            np.testing.assert_allclose(r.sdf_mean_var(*args).dropna(),variance(avg @ D @ B),atol=1e-10)
+#+end_src
+
+#+begin_src python :tangle ../cfe/test/test_joint.py
+def test_joint_default_and_saved_estimators(tmp_path):
+    from cfe import read_pickle
+    from cfe.sdf import SDF
+    from cfe.bootstrap import bootstrap
+
+    rng = np.random.default_rng(34)
+    mask = rng.random((90,3,5))>.23
+    mask[:,:,:2] = True
+    y,d,_ = dgp.frisch_panel(np.linspace(.5,1.5,5),rng.normal(size=(90,3)),
+                             A=rng.normal(size=(3,5)),obs=mask,sd_e=.25,rng=rng)
+    r = Regression(y=y,d=d)
+    old = Regression(y=y,d=d,w_estimator='legacy',w_solver='closed_form')
+    ref = JointW.from_regression(r)
+    pd.testing.assert_series_equal(r.get_w(),ref.w)
+    assert (r.w-old.get_w()).abs().max()>.01
+    np.testing.assert_allclose(old.w,estimate_w(Mpi(old.y-old.gamma_d),old.beta,
+                                                solver='closed_form')[0],atol=1e-10)
+    with pytest.raises(ValueError,match='complete reporting'):
+        SDF(old,'within').log()
+    for fit,kind in [(old,'legacy'),(r,'joint')]:
+        fit.get_pi()
+        np.testing.assert_allclose(fit.score_w(fit.y,fit.d),fit.w,atol=1e-9)
+        sv = fit.sdf(nominal=True)
+        if kind=='legacy':
+            del fit.attrs['w_estimator']  # pre-switch pickle
+        path = tmp_path/(kind+'.rgsn')
+        fit.to_pickle(path)
+        saved = read_pickle(path)
+        assert saved.attrs['w_estimator']==kind
+        pd.testing.assert_series_equal(saved.sdf(nominal=True),sv)
+        draws = bootstrap(saved,'panel',draws=2,seed=51)
+        assert draws.recipe['settings']['w_estimator']==kind
+        np.testing.assert_allclose(draws.point('pi').reindex(fit.pi.index),fit.pi,atol=1e-9)
+    with pytest.raises(ValueError,match='w_estimator'):
+        Regression(y=y,d=d,w_estimator='unknown')
+
+
+def test_joint_within_item_shock_and_support():
+    from cfe.sdf import SDF
+    cells = pd.MultiIndex.from_product([range(3),[0,1],['M']],names=['i','t','m'])
+    b = pd.Series([1.,2.,1.],index=pd.Index(range(3),name='j'))
+    Y = pd.DataFrame(np.outer(cells.get_level_values('t'),[1.,0.,-1.]),
+                     index=cells,columns=b.index)
+    Y.iloc[:2,2] = Y.iloc[2:4,0] = np.nan
+    y = Y.stack().dropna()
+    args = dict(y=y,beta=b,gamma_d=0*y)
+    r = Regression(**args)
+    old = Regression(**args,w_estimator='legacy',w_solver='closed_form')
+    np.testing.assert_allclose(-old.log_sdf().dropna(),[.2,-.2,0.],atol=1e-12)
+    np.testing.assert_allclose(SDF(r,'within').log().dropna(),0.,atol=1e-12)
+    np.testing.assert_allclose(SDF(r,'within').ratio().dropna(),1.,atol=1e-12)
+    with pytest.raises(ValueError,match='varying loadings'):
+        Regression(y=y,beta=b*0+1,gamma_d=y*0).get_w()
+    # Without the common item the two baskets are disconnected.
+    cut = y[(y.index.get_level_values('j')!=1) & (y.index.get_level_values('i')!=2)]
+    with pytest.raises(ValueError,match='Disconnected'):
+        Regression(y=cut,beta=b,gamma_d=cut*0).get_w()
+
+
+def test_joint_saturated_and_singleton():
+    from cfe.sdf import SDF
+    y,b = _panel()
+    r = Regression(y=y,beta=b,gamma_d=0*y)
+    r.get_w()
+    V = r.w_cov(min_goods=1)
+    assert V.var().notna().all() and r.w_cov().var().isna().sum()==1
+    assert len(SDF(r,'within').log_var().dropna())==4
+    with pytest.raises(ValueError,match='HC2'):
+        SDF(r,'within',cov='hc2').log_var()
+    tree = y[y.index.get_level_values('i')==2]
+    fit = Regression(y=tree,beta=b,gamma_d=tree*0)
+    assert fit.sdf(estimator='naive').notna().sum()==1
+    assert fit.sdf_var().isna().all() and fit.pi_var().isna().all()
+#+end_src
+
+#+begin_src python :tangle ../cfe/test/test_sdf.py
+def test_joint_sdf_coverage():
+    """Redraw persistent report errors on the same incomplete panel with known beta."""
+    design = _design(N=120,T=3,J=8,p_obs=.65,seed=7)
+    k = 1.2
+    components = ['real','nominal','within']
+
+    def fit(**kwargs):
+        y,_,truth = dgp.frisch_panel(**design,**kwargs)
+        return rgsn.Regression(y=y,beta=truth['beta'],gamma_d=y.groupby('j').transform('mean'))
+
+    clean = fit(Omega=np.zeros((8,8)),rng=0)
+    target = {c:SDF(clean,c).log(k) for c in components}
+    stats = {c:[] for c in components}
+    for seed in range(100,164):
+        r = fit(sd_e=np.linspace(.4,.7,8),rho_e=.5,rng=seed)
+        for c in components:
+            m = SDF(r,c)
+            v = m.log_var(k).dropna()
+            err = (m.log(k)-target[c]).loc[v.index]
+            assert len(v)>200 and np.isfinite(err).all() and (v>0).all()
+            stats[c].append([(abs(err)<1.96*np.sqrt(v)).mean(),(err**2).mean(),
+                             v.mean(),np.exp(err-v/2).mean()])
+    for c in components:
+        coverage,mse,variance,ratio = np.mean(stats[c],axis=0)
+        print(c,coverage,variance/mse,ratio)
+        assert .93 < coverage < .97
+        assert .92 < variance/mse < 1.08
+        assert abs(ratio-1) < .025
 #+end_src
