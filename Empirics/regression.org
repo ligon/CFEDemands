@@ -3725,71 +3725,110 @@ It's possible to estimate =w= without first estimating \beta, etc. or using fact
         return fig
 #+end_src
 * Interface to demand module
-We've tucked code to calculate demands and related objects into =cfe.demands=.  The functions defined there generally take a list of parameters which define utility, along with variables such as price and budget that are mapped into quantities demanded, or other outcomes.
 
-Since after estimation a =Regression= instance has utility parameters recorded as attributes, it's convenient to provide the various demand functions as methods associated with the =Regression= class.
+At the reference prices \(p^0\), normalize marginal utility of expenditure to one at \(w=0\).
+Write \(g_j\) for the fitted demographic term and \(f_j\) for the mean of \(\pi+A_j\) over the market-periods with a fitted effect for good \(j\).
+The reference log outlay is \(a_j=g_j+f_j\).
+With zero translation, ConsumerDemands gives quantities \(q_j=(\alpha_j/(p_j\lambda))^{\beta_j}\).
+To match the reference basket we therefore need
+\[
+  \log\alpha_j=\frac{a_j-(1-\beta_j)\log p^0_j}{\beta_j}.
+\]
+The default \(p^0_j=\exp f_j\) retains the existing price proxy.
+With this convention \(\log\alpha_j=f_j+g_j/\beta_j\).
+The fitted effects alone do not identify market prices.
+Supply =reference_prices= when the reference vector is observed.
+
+Having calibrated preferences, evaluate demand at =p= holding \(\alpha\) fixed.
+At fixed marginal utility a change in log price then changes log outlay by \(1-\beta_j\) times that change.
+With a fixed budget, ConsumerDemands solves for marginal utility again.
+This is one representative market at the fitted scale of \(\beta\).
+The calibration makes no claim that a single price vector can reproduce all the fitted market-period effects.
 
 #+name: regression_demand_interface
 #+begin_src python :noweb no-export :results output :tangle ../cfe/regression.py
 import consumerdemands
 import pandas as pd
 
-def _demand_parameters(self,p=None,d=None):
-    """Return tuple of p and dictionary of (alpha,beta,phi) from regression instance.
+def _demand_prices(values,goods):
+    """Put a positive vector of prices in the same order as the loadings."""
+    if isinstance(values,pd.Series):
+        if not values.index.is_unique or len(values)!=len(goods):
+            raise ValueError("Supply one price per fitted good.")
+        values = values.reindex(goods)
+    prices = np.asarray(values,dtype=float)
+    if prices.shape!=(len(goods),) or not np.isfinite(prices).all() or (prices<=0).any():
+        raise ValueError("Supply one finite, positive price per fitted good.")
+    return prices
 
-    Suitable for passing to =cfe.demand= functions.
+
+def _demand_parameters(self,p=None,d=None,*,reference_prices=None):
+    """Prices and ConsumerDemands parameters in the order of beta.
+
+    Calibrate to fitted log outlays at w=0, normalizing lambda to one
+    there. reference_prices defaults to exp(mean(pi + Ar)) by good.
+    Supply observed reference prices in the same units as p to override
+    this proxy. p is the vector at which to evaluate demand, defaulting
+    to the reference vector. Changing p alone leaves preferences fixed.
+    Series are matched by good. Arrays are positional.
+
+    d is one row of the fitted design (including the constant). With
+    d omitted use mean gamma_d by good. Use the fitted scale of beta.
     """
-
-    beta = self.beta
-    n = len(beta)
+    b = self.get_beta() if self.beta is None else self.beta
+    goods = b.index
+    beta = b.to_numpy(dtype=float)
+    if not goods.is_unique or not np.isfinite(beta).all() or (beta<=0).any():
+        raise ValueError("Demand evaluation requires one finite, positive beta per good.")
 
     if d is None:
         gd = self.get_gamma_d().groupby('j').mean()
     else:
-        gd = d@self.gamma.T
+        if isinstance(d,pd.DataFrame) and len(d)==1:
+            d = d.iloc[0]
+        gd = d @ self.get_gamma().T
+    if not isinstance(gd,pd.Series):
+        raise ValueError("Supply a single row of the demographic design.")
+    gd = gd.reindex(goods).to_numpy(dtype=float)
 
-    alpha = np.exp(gd)
-
-    if p is None or len(p)==0:
-        prices = np.exp((self.pi + self.Ar).groupby('j').mean())
+    if self.y is not None and self.pi is None:
+        self.get_pi()
+    if self.pi is None and self.Ar is None:
+        # Components supplied without price effects describe the unit baseline.
+        offset = np.zeros(len(goods))
+    elif self.pi is None or self.Ar is None:
+        raise ValueError("Supply both pi and Ar for the fitted price effects.")
     else:
-        prices = p
+        offset = (self.pi + self.Ar).groupby('j').mean().reindex(goods).to_numpy(dtype=float)
+    if not np.isfinite(gd).all() or not np.isfinite(offset).all():
+        raise ValueError("Missing or nonfinite fitted log outlays for a good.")
 
-    assert len(prices), f"What happened to prices? p={prices}."
+    # At reference prices p0 and lambda=1, beta*log(alpha) +
+    # (1-beta)*log(p0) must equal gd + offset (predict_y).
+    with np.errstate(over='ignore',under='ignore'):
+        if reference_prices is None:
+            p0 = _demand_prices(np.exp(offset),goods)
+            log_alpha = offset + gd/beta
+        else:
+            p0 = _demand_prices(reference_prices,goods)
+            log_alpha = (gd + offset - (1-beta)*np.log(p0))/beta
+        alpha = np.exp(log_alpha)
+    if not np.isfinite(alpha).all() or (alpha<=0).any():
+        raise ValueError("Calibrated alpha is outside the positive floating-point range. "
+                         "Check the fitted beta and reference prices.")
 
-    phi = 0 # phi not (yet?) an attribute of Regression.
+    prices = p0 if p is None or np.size(p)==0 else _demand_prices(p,goods)
+    return prices,{'alpha':alpha,'beta':beta,'phi':0}
 
-    # Cast to numeric arrays
-    try:
-        prices = prices.values
-    except AttributeError:
-        pass
-
-    try:
-        alpha = alpha.values
-    except AttributeError:
-        pass
-    try:
-        beta = beta.values
-    except AttributeError:
-        pass
-
-    try:
-        phi = phi.values
-    except AttributeError:
-        pass
-
-    return prices,{'alpha':alpha,'beta':beta,'phi':phi}
-
-def _lambdavalue(self,x,p=None,z=None):
+def _lambdavalue(self,x,p=None,z=None,*,reference_prices=None):
     """Marginal utility at expenditures x.
     """
 
-    p,pparms = _demand_parameters(self,p,z)
+    p,pparms = _demand_parameters(self,p,z,reference_prices=reference_prices)
 
     return consumerdemands.lambdavalue(x,p,pparms)
 
-def _demands(self,x,p=None,z=None,type="Marshallian"):
+def _demands(self,x,p=None,z=None,type="Marshallian",*,reference_prices=None):
     """Quantities demanded at prices p for household with observable
     characteristics z, having a utility function with parameters given
     by (possibly estimated) attributes from a Regression (i.e., the
@@ -3804,18 +3843,20 @@ def _demands(self,x,p=None,z=None,type="Marshallian"):
     Ethan Ligon                                    April 2019
     """
 
-    idx = self.get_beta().index
-    p,pparms = _demand_parameters(self,p,z)
+    return _priced_quantities(self,x,p,z,type,reference_prices)[1]
+
+
+def _priced_quantities(self,x,p,z,type,reference_prices):
+    p,pparms = _demand_parameters(self,p,z,reference_prices=reference_prices)
 
     Qs = {'Marshallian':consumerdemands.marshallian.demands,
           'Hicksian':consumerdemands.hicksian.demands,
           'Frischian':consumerdemands.frischian.demands}
 
-    q = pd.Series(Qs[type](x,p,pparms),index=idx,name='quantities')
+    q = pd.Series(Qs[type](x,p,pparms),index=self.beta.index,name='quantities')
+    return p,q
 
-    return q
-
-def _expenditures(self,x,p=None,z=None,type='Marshallian'):
+def _expenditures(self,x,p=None,z=None,type='Marshallian',*,reference_prices=None):
     """Expenditures for different goods at prices p for household with observable
     characteristics z, having a utility function with parameters given
     by (possibly estimated) attributes from a Regression (i.e., the
@@ -3830,14 +3871,11 @@ def _expenditures(self,x,p=None,z=None,type='Marshallian'):
     Ethan Ligon                                    April 2023
     """
 
-    p,pparms = _demand_parameters(self,p,z)
-
-    q = _demands(self,x,p=p,z=z,type=type)
-
+    p,q = _priced_quantities(self,x,p,z,type,reference_prices)
     return p*q
 
 
-def _utility(self,x,p=None,z=None,type="Marshallian"):
+def _utility(self,x,p=None,z=None,type="Marshallian",*,reference_prices=None):
     """(Indirect) utility
 
     Level of utility at prices p for household with observable
@@ -3854,15 +3892,15 @@ def _utility(self,x,p=None,z=None,type="Marshallian"):
     Ethan Ligon                                    April 2019
     """
 
-    p,pparms = _demand_parameters(self,p,z)
+    p,pparms = _demand_parameters(self,p,z,reference_prices=reference_prices)
 
     Us = {'Marshallian':consumerdemands.marshallian.indirect_utility,
-          'Hicksian': lambda U,**xargs: U,
+          'Hicksian': lambda U,p,parms: U,
           'Frischian':consumerdemands.frischian.indirect_utility}
 
     return Us[type](x,p,pparms)
 
-def _expenditurefunction(self,x,p=None,z=None,type='Hicksian'):
+def _expenditurefunction(self,x,p=None,z=None,type='Hicksian',*,reference_prices=None):
     """Total Expenditures
 
     Expenditures at prices p for household with observable
@@ -3879,23 +3917,24 @@ def _expenditurefunction(self,x,p=None,z=None,type='Hicksian'):
     Ethan Ligon                                    April 2019
     """
 
-    p,pparms = _demand_parameters(self,p,z)
+    p,pparms = _demand_parameters(self,p,z,reference_prices=reference_prices)
 
-    Xs = {'Marshallian': lambda U,**xargs: U,
+    Xs = {'Marshallian': lambda U,p,parms: U,
           'Hicksian': consumerdemands.hicksian.expenditurefunction,
           'Frischian':consumerdemands._core.expenditures}
 
     return Xs[type](x,p,pparms)
 
-def _relative_risk_aversion(self,p=None,z=None):
+def _relative_risk_aversion(self,p=None,z=None,*,reference_prices=None):
     """Returns relative risk aversion =function= that varies with =x=.
 
-    Varies with prices p, and observablecharacteristics z.
+    Varies with evaluation prices p and design row z. See
+    demand_parameters for how reference_prices calibrates preferences.
 
     Ethan Ligon                                    December 2022
     """
 
-    p,pparms = _demand_parameters(self,p,z)
+    p,pparms = _demand_parameters(self,p,z,reference_prices=reference_prices)
 
     return consumerdemands.demands.relative_risk_aversion(p,pparms)
 
@@ -3907,6 +3946,137 @@ Regression.lambdavalue = _lambdavalue
 Regression.indirect_utility = _utility
 Regression.expenditure = _expenditurefunction
 Regression.relative_risk_aversion = _relative_risk_aversion
+#+end_src
+
+** Checking the calibration against fitted outlays
+
+#+begin_src python :tangle ../cfe/test/test_demand_parameters.py :eval never-export
+import numpy as np
+import pandas as pd
+import pytest
+from cfe import Regression
+
+
+def _basket(w=0., effects=(1.,1.)):
+    goods = pd.Index(['a','b'],name='j')
+    cells = pd.MultiIndex.from_product([[1],[0],['M']],names=['i','t','m'])
+    items = pd.MultiIndex.from_product([[0],['M'],goods],names=['t','m','j'])
+    gd = pd.DataFrame(np.log([[4.,4.]]),index=cells,columns=goods).stack()
+    offset = np.log(effects)
+    return Regression(beta=pd.Series([.5,1.],index=goods),gamma_d=gd,
+                      w=pd.Series(w,index=cells),
+                      pi=pd.Series(offset.mean(),index=items.droplevel('j').unique()),
+                      Ar=pd.Series(offset-offset.mean(),index=items))
+
+
+def _outlays(r):
+    return np.exp(r.get_predicted_log_expenditures()).to_numpy()
+
+
+def test_demand_calibration_at_unit_prices():
+    # Issue 19. The reference uses only the fitted regression, never a demand call.
+    r = _basket()
+    p = np.ones(2)
+    np.testing.assert_allclose(_outlays(r),[4.,4.])
+    np.testing.assert_allclose(r.expenditures(1.,p=p,type='Frischian'),[4.,4.])
+    np.testing.assert_allclose(r.expenditures(8.,p=p),[4.,4.])
+    assert r.lambdavalue(8.,p=p) == pytest.approx(1.)
+    h = 1e-5
+    slope = (np.log(_outlays(_basket(h)).sum())-np.log(_outlays(_basket(-h)).sum()))/(2*h)
+    assert 1/slope == pytest.approx(4/3,rel=1e-9)
+    assert r.relative_risk_aversion(p=p)(8.) == pytest.approx(1/slope,rel=1e-8)
+
+
+def test_fitted_basket_with_price_and_item_effects():
+    r = _basket(.4,(2.,3.))
+    x = _outlays(r)
+    p,_ = r.demand_parameters()
+    np.testing.assert_allclose(p,[2.,3.])
+    np.testing.assert_allclose(r.expenditures(np.exp(-.4),type='Frischian'),x)
+    np.testing.assert_allclose(r.expenditures(x.sum()),x)
+    # Actual reference prices need not equal the fitted price proxy.
+    ref = pd.Series({'b':5.,'a':3.})
+    kw = dict(reference_prices=ref)
+    np.testing.assert_allclose(r.expenditures(np.exp(-.4),type='Frischian',**kw),x)
+    np.testing.assert_allclose(r.demands(x.sum(),**kw),x/[3.,5.])
+    assert r.lambdavalue(x.sum(),**kw) == pytest.approx(np.exp(-.4))
+    assert r.relative_risk_aversion(**kw)(x.sum()) == pytest.approx(x.sum()/(x[0]/2+x[1]))
+    utility = r.indirect_utility(x.sum(),**kw)
+    assert r.expenditure(utility,**kw) == pytest.approx(x.sum())
+    assert r.expenditure(x.sum(),type='Marshallian',**kw) == pytest.approx(x.sum())
+    assert r.indirect_utility(utility,type='Hicksian',**kw) == pytest.approx(utility)
+    assert r.indirect_utility(np.exp(-.4),type='Frischian',**kw) == pytest.approx(utility)
+
+
+@pytest.mark.parametrize('estimator',['joint','legacy'])
+def test_demand_calibration_of_a_panel(estimator):
+    from cfe import dgp
+    rng = np.random.default_rng(19)
+    y,d,_ = dgp.frisch_panel([.5,1.,1.5],rng.normal(size=(60,3)),
+                             pi=np.array([-.3,.2,.6]),sd_e=.1,rng=rng)
+    r = Regression(y=y,d=d,w_estimator=estimator)
+    p,_ = r.demand_parameters()
+    # Average the fitted log outlays at w=0, giving each period equal weight.
+    fitted = r.get_predicted_log_expenditures().unstack('j')
+    baseline = fitted - np.outer(r.w.reindex(fitted.index),r.beta.reindex(fitted.columns))
+    target = np.exp(baseline.groupby(['t','m']).mean().mean()).reindex(r.beta.index)
+    np.testing.assert_allclose(p,np.exp((r.pi+r.Ar).groupby('j').mean()).reindex(r.beta.index))
+    np.testing.assert_allclose(r.expenditures(1.,type='Frischian'),target,atol=1e-9)
+    np.testing.assert_allclose(r.expenditures(target.sum()),target,atol=1e-9)
+
+
+def test_counterfactual_prices_leave_preferences_fixed():
+    r = _basket(effects=(2.,3.))
+    ref = [3.,5.]
+    prices = pd.Series({'b':10.,'a':12.})
+    _,base = r.demand_parameters(reference_prices=ref)
+    p,changed = r.demand_parameters(prices,reference_prices=ref)
+    np.testing.assert_array_equal(p,[12.,10.])
+    np.testing.assert_array_equal(changed['alpha'],base['alpha'])
+    # At fixed lambda quadrupling price doubles outlay for beta=.5.
+    # For beta=1 changing price leaves outlay unchanged.
+    x = r.expenditures(1.,p=prices,type='Frischian',reference_prices=ref)
+    np.testing.assert_allclose(x,[16.,12.])
+    np.testing.assert_allclose(r.demands(28.,p=prices,reference_prices=ref),
+                               r.demands(56.,p=2*prices,reference_prices=ref))
+    np.testing.assert_allclose(r.expenditures(1.,p=[8.,6.],type='Frischian'),[16.,12.])
+
+
+def test_good_order_and_supplied_demographic_design():
+    r = _basket()
+    r.beta = r.beta.iloc[::-1]
+    r.gamma = pd.DataFrame({'Constant':np.log([2.,3.]),'size':[.5,0.]},index=['a','b'])
+    design = pd.Series({'size':2.,'Constant':1.})
+    costs = r.expenditures(1.,z=design,type='Frischian')
+    assert costs.index.equals(r.beta.index)
+    np.testing.assert_allclose(costs,[3.,2.*np.e])
+    np.testing.assert_allclose(r.expenditures(1.,z=design.to_frame().T,type='Frischian'),costs)
+
+
+def test_demand_calibration_without_price_effects():
+    r = _basket()
+    r.pi = None
+    with pytest.raises(ValueError,match='pi and Ar'):
+        r.demand_parameters()
+    r.Ar = None
+    np.testing.assert_allclose(r.expenditures(1.,p=[4.,2.],type='Frischian'),[8.,4.])
+
+
+@pytest.mark.parametrize('bad',[[1.],[1.,0.],[np.nan,1.],pd.Series({'a':2.,'c':1.})])
+def test_demand_prices_must_cover_the_goods(bad):
+    r = _basket()
+    with pytest.raises(ValueError,match='price'):
+        r.demand_parameters(p=bad)
+    with pytest.raises(ValueError,match='price'):
+        r.demand_parameters(reference_prices=bad)
+
+
+@pytest.mark.parametrize('bad',[0.,-.5,np.inf,1e-10])
+def test_unusable_loadings_fail_before_demand_evaluation(bad):
+    r = _basket()
+    r.beta.iloc[0] = bad
+    with pytest.raises(ValueError,match='beta|alpha'):
+        r.demand_parameters()
 #+end_src
 
 

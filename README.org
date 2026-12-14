@@ -83,3 +83,25 @@ To include their sampling variation in aggregate statistics, use =cfe.bootstrap.
 The older =get_beta(compute_se=True)= resamples residual rows within market and period and holds the first stage fixed.
 Neither bootstrap corrects bias from selective reporting.
 
+** Demand and relative risk aversion in 0.11.1
+
+The demand methods now reproduce fitted outlays in the reference market at the fitted scale of the Frisch elasticities.
+This changes demand and relative risk aversion calculated from earlier fits.
+Recompute those results from the fit, including any scale derived from them for Euler tests.
+The regression estimates and direct SDF formulas are unchanged.
+
+Use =reference_prices= to calibrate preferences and =p= to evaluate a price change.
+Both take positive vectors in the same units, either Series indexed by good or arrays in the order of =r.beta=.
+With =p= omitted, demand is evaluated at the reference prices.
+
+#+begin_src python :eval never-export :tangle no
+x0 = r.expenditures(budget, reference_prices=p0)
+x1 = r.expenditures(budget, p=p1, reference_prices=p0)
+rra = r.relative_risk_aversion(p=p1, reference_prices=p0)(budget)
+#+end_src
+
+The default reference price for each good is the geometric mean of =exp(pi + Ar)= across its fitted market-periods.
+This is a proxy.
+The reference household uses the mean fitted demographic term for each good unless a design row =z= is supplied.
+Marginal utility is normalized to one when reference welfare is zero.
+
