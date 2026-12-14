@@ -8,7 +8,7 @@ from .regression import Regression, read_pickle #,read_sql
 from . import bootstrap
 
 try: 
-    from importlib.metadata import version # Set in file VERSION
+    from importlib.metadata import version
 except:
     from importlib_metadata import version # for python 3.7.9
 
