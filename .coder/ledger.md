@@ -82,8 +82,9 @@ E.org = `Empirics/cfe_estimation.org`); the tangled `cfe/*.py` mirror them.
 | `cfe.regression.Regression` | R.org:1285 | estimation object (construct from `y`,`d`; runs `prepare_data` in `__init__`) | `cfe/test/test_regression.py` |
 | `Regression.get_beta()` | R.org:1404 | Frisch elasticities β (+ bootstrap SE) | test_regression |
 | `Regression.get_w()` | R.org:1538 | welfare `w = -log λ` | test_regression |
-| `Regression.relative_risk_aversion()` | R.org:2116 / bound 2135 | **R_λ(x) curvature**, returns a callable; delegates to `consumerdemands.demands.relative_risk_aversion` | not directly |
-| `Regression.indirect_utility()` | R.org:2066 / bound 2133 | indirect utility (Marshallian/Frischian) via `consumerdemands` | not directly |
+| `Regression.demand_parameters()` | R.org:3765 | Calibrate at `reference_prices`, defaulting to the geometric price proxy. Hold alpha fixed when changing evaluation prices `p`. | `test_demand_parameters.py` |
+| `Regression.relative_risk_aversion()` | R.org:3928 | **R_λ(x) curvature**, returns a callable delegated to `consumerdemands.demands.relative_risk_aversion` | `test_demand_calibration_at_unit_prices` compares to the numerical derivative of fitted outlays |
+| `Regression.indirect_utility()` | R.org:3878 | indirect utility via `consumerdemands` | `test_fitted_basket_with_price_and_item_effects` |
 | `Regression.predicted_expenditures()` | R.org:1822 | predicted expenditures | test_regression |
 | `Regression.graph_beta()` | R.org:1925 | canonical β plot | — |
 | `w_var(e,beta,cov=...)` · `w_cov(e,beta)` | R.org:698 · 901 | welfare-uncertainty inference; `cov='hc2'` is leverage-corrected (HC0 biased low); `w_cov` → factored `WCov` for generated-regressor propagation | `cfe/test/test_w_var.py` |
@@ -117,6 +118,7 @@ Do **not** hand-roll R_λ / CV² / share-weighted curvature from primitives.
 - **λ** = marginal utility of expenditure; **w = -log λ** (welfare; bigger = better / less scarce).
 - **β_j are FRISCH elasticities, NOT income elasticities.** Identified up to scale; a single β_j above/below 1 is **not** meaningful in isolation — only the **dispersion** across goods is interpretable.
 - **Indices:** i households · t periods · m markets · j goods · k characteristics; cell `c=(i,t,m)`.
+- **Demand calibration (issue 19):** With zero translation and positive beta, match the fitted reference log outlay `a = gd + mean(pi + Ar)` at lambda one. Use `log(alpha) = (a - (1 - beta)*log(p0))/beta` for reference prices p0. The geometric proxy `p0 = exp(mean(pi + Ar))` is a normalization. ConsumerDemands takes evaluation prices, which must not enter that calibration. See `ledgers/2026-12-14-demand-calibration.org` in the agent project.
 - **Results are `.rgsn` files, read with `cfe.read_pickle`, never raw `pickle.load`.** Don't give a results file a `.pickle` extension.
 - **Literate:** edit the `.org`, then `make tangle`; `cfe/*.py` and `cfe/test/*.py` are gitignored build artifacts — editing them directly is wrong (`make clean` deletes them).
 - Decomposition `y = pi_tm + A(r)_tmj + beta_j w_itm + gamma d + e`, with **A(r) ⊥ beta by construction** (welfare already orthogonal to relative prices).
