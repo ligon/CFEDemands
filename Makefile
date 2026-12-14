@@ -1,7 +1,7 @@
 ORG_INPUTS = Empirics/cfe_estimation.org \
 	     Empirics/regression.org Files/input_files.org
 
-.PHONY: tangle wheel build upload localinstall devinstall clean test CHANGES.txt release
+.PHONY: tangle wheel build upload localinstall devinstall clean test CHANGES.txt release test-release
 
 all: tangle test devinstall wheel
 
@@ -38,19 +38,14 @@ devinstall: tangle test
 upload: wheel
 	poetry publish
 
-# Usage: make release BUMP=patch  (or minor, major, prepatch, etc.)
-# Bumps and tags only; it deliberately does not build, because the artifact must
-# come from the bumped version.  Publishing to PyPI is done by the
-# publish-to-pypi workflow when a GitHub Release is published; 'make upload' is
-# the manual fallback.
-BUMP ?= patch
-release: tangle test
-	$(eval NEW_VER := $(shell poetry version $(BUMP) -s))
-	git add pyproject.toml
-	git commit -m "Bump version to $(NEW_VER)"
-	git tag v$(NEW_VER)
-	@echo "Tagged v$(NEW_VER). Run 'git push && git push --tags', then publish a"
-	@echo "GitHub Release for v$(NEW_VER) to build and upload to PyPI."
+# Publishes to GitHub and PyPI. See README.org for notes and retries.
+# Keep all side effects in the recipe so that make -n release is safe.
+release: export BUMP ?= patch
+release:
+	@bash scripts/release.sh
+
+test-release:
+	@bash tests/release.sh
 
 clean:
 	-rm -f dist/*.tar.gz dist/*.exe dist/*.whl

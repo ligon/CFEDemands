@@ -105,3 +105,29 @@ This is a proxy.
 The reference household uses the mean fitted demographic term for each good unless a design row =z= is supplied.
 Marginal utility is normalized to one when reference welfare is zero.
 
+* Publishing a release
+
+Run =make release= from =master= in the maintainer checkout after integrating the changes.
+This publishes a patch release to GitHub and PyPI.
+It requires a clean tracked tree, a writable =origin= for =ligon/CFEDemands=, an authenticated =gh=, Poetry, Emacs, Bash, =curl= and =jq=.
+
+Use =BUMP= to select another Poetry version rule.
+GitHub generates the notes unless you supply a Markdown file, as in this example.
+
+#+begin_example
+make release BUMP=minor NOTES="release notes.md"
+#+end_example
+
+The target tangles the Org sources, installs dependencies and runs the tests afresh.
+It commits the version in =pyproject.toml= and =cfe/VERSION= and refreshes the locally installed package.
+It then pushes =master= and the corresponding tag atomically.
+Publishing the GitHub Release starts [[file:.github/workflows/publish.yml][the PyPI workflow]].
+The target waits for that run and checks that PyPI lists both a wheel and a source distribution for the new version.
+
+If the version is already committed, run =make release BUMP=current= at that commit.
+This also resumes an interrupted release.
+Supply the same =NOTES= file if GitHub still needs to create the release.
+If Actions failed, inspect the run and rerun the failed jobs on GitHub after resolving the cause.
+The target reuses a matching tag and release and never moves an existing tag.
+
+Use =make test-release= to exercise the release steps against a local Git remote with simulated GitHub and PyPI responses.
