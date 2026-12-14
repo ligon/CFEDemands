@@ -48,6 +48,8 @@ jobs:
           missing=0
           for f in cfe/__init__.py cfe/regression.py cfe/estimation.py \
                    cfe/df_utils.py cfe/dgp.py cfe/input_files.py \
+                   cfe/bootstrap.py cfe/joint.py cfe/sdf.py \
+                   cfe/test/test_bootstrap.py cfe/test/test_joint.py cfe/test/test_sdf.py \
                    cfe/test/test_regression.py; do
             if [ ! -s "$f" ]; then echo "::error::tangle did not produce $f"; missing=1; fi
           done
@@ -88,7 +90,9 @@ jobs:
               sys.exit(f'expected exactly one wheel, found {wheels}')
           names = zipfile.ZipFile(wheels[0]).namelist()
           required = ['cfe/__init__.py', 'cfe/regression.py',
-                      'cfe/estimation.py', 'cfe/df_utils.py']
+                      'cfe/estimation.py', 'cfe/df_utils.py', 'cfe/dgp.py',
+                      'cfe/input_files.py', 'cfe/bootstrap.py', 'cfe/joint.py',
+                      'cfe/sdf.py']
           missing = [n for n in required if n not in names]
           if missing:
               sys.exit(f'{wheels[0]} is missing {missing}')

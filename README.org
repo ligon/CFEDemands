@@ -53,3 +53,33 @@ import cfe
 Note: The package name for installation is =CFEDemands=, but the
 import name is =cfe=.
 
+** Welfare and stochastic discount factors in 0.11.0
+
+New fits estimate household welfare and item effects jointly within each market and period, conditional on the fitted elasticities and controls.
+This can change results when households report different baskets.
+For the previous welfare estimator, pass =w_estimator='legacy'= to =Regression=.
+
+Given log expenditures =y=, household characteristics =d= and a scale =k= chosen for the application, compute ratios for consecutive waves as follows.
+
+#+begin_src python :eval never-export :tangle no
+from cfe import Regression
+from cfe.sdf import SDF
+
+r = Regression(y=y, d=d)
+real = r.sdf(k=k)
+nominal = r.sdf(k=k, nominal=True)
+within = SDF(r, component='within').ratio(k=k)
+#+end_src
+
+The ratios are dated at the later wave and omit time preference.
+Use the nominal ratio when the fitted price index is the appropriate deflator for a money return.
+The within ratio removes household and market-period effects before differencing.
+An Euler test using it must restore the relevant common component.
+An outside-good price adjustment depends on the application.
+
+The default antilog subtracts half the estimated log variance, a correction for normal measurement error.
+Analytical variances condition on the fitted loadings.
+To include their sampling variation in aggregate statistics, use =cfe.bootstrap.bootstrap(r, 'panel', draws=200, seed=0)= for a household panel or specify ='repeated_cross_sections'= for independent samples by market and period.
+The older =get_beta(compute_se=True)= resamples residual rows within market and period and holds the first stage fixed.
+Neither bootstrap corrects bias from selective reporting.
+
