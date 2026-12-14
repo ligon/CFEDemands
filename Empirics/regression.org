@@ -49,7 +49,7 @@ def to_series(df):
     for n in df.columns.names:
         df = df.stack(n)
 
-    return df
+    return df.dropna()
 
 def inner(a,b,idxout,colsout,fill_value=None,method='sum'):
     """
@@ -276,7 +276,7 @@ def Md_generator(X,d,method='categorical',expected=False,Mpd=False):
                 Gamma.index.name = 'j'
 
                 try:
-                    EdX = EdX.stack()
+                    EdX = EdX.stack().dropna()
                 except AttributeError:
                     pass
 
@@ -296,7 +296,7 @@ def Md_generator(X,d,method='categorical',expected=False,Mpd=False):
                 MdX.columns.name = 'j'
 
                 try:
-                    MdX = MdX.stack()
+                    MdX = MdX.stack().dropna()
                 except AttributeError:
                     pass
 
@@ -591,7 +591,7 @@ def estimate_w(y,beta,verbose=False,solver='lsqr'):
         much faster, which matters when the fit is repeated in a simulation.
     """
     try:
-        y0 = y.stack()
+        y0 = y.stack().dropna()
     except AttributeError:
         y0 = y
 
@@ -3474,6 +3474,8 @@ def test_rectify_is_gone():
         One standard (and the default) way to calculate these is by assuming that the distribution of e is normal.  An alternative is to resample residuals.
 
         Regardless of whether resampling is chosen, means (and variances) are selected at the level of the list clusterby.
+        Use resample=True for a tolerance of 0.01 or pass a tolerance in (0,1).
+        A cluster with one observed residual has zero empirical variance.
         """
         if self.yhat is None:
             self.yhat = self.get_predicted_log_expenditures(fill_missing=True,verbose=verbose)
@@ -3483,20 +3485,19 @@ def test_rectify_is_gone():
 
         if not resample:
             # Use iqr instead of variance for some robustness to outliers
-            # Relation for normal dist: iqr/1.3489795 = sigma
-            evar = (eg.transform(iqr)/1.3489795)**2
+            evar = eg.transform(iqr,std=True)**2
         else:
-            if resample < 1: # Assume this is a tolerance
-                tol = resample
-            last = -1
-            evar = e.dropna().groupby(clusterby).transform(np.var)
+            tol = .01 if resample is True else resample
+            if not 0 < tol < 1:
+                raise ValueError("Pass resample=True or a tolerance in (0,1).")
+            evar = eg.transform('var',ddof=0)
             evar = evar.sort_index(level=clusterby)
             i = 0
             diff = 1
             while diff>tol:
                 last = evar
                 esample = eg.sample(frac=1,replace=True)
-                drawvar = (esample.groupby(clusterby).transform(iqr)/1.3489795)**2
+                drawvar = esample.groupby(clusterby).transform(iqr,std=True)**2
                 evar = i/(i+1)*evar + drawvar.values/(i+1)
                 i += 1
                 diff = np.abs(evar-last).max()
@@ -5298,6 +5299,36 @@ def test_estimate_w_preserves_market_labels_and_known_scores():
     assert_series_equal(w,expected,check_exact=False,rtol=1e-10,atol=1e-10)
 
 
+def test_missing_reports_on_stacked_input(fit):
+    from cfe.regression import to_series, Md_generator
+    r,Y,d = fit
+    # Include empty cells explicitly even on pandas versions that omit them.
+    long = pd.Series(Y.to_numpy().ravel(), index=pd.MultiIndex.from_tuples(
+        [(*cell,j) for cell in Y.index for j in Y.columns], names=['i','t','m','j']))
+    assert_series_equal(to_series(Y),long.dropna())
+    stacked = Regression(y=long,d=d,min_obs=10,min_prop_items=.4,alltm=True)
+    assert_series_equal(stacked.y,r.y)
+    for residuals in (stacked.get_MpMdy(),stacked.get_Mpdy()):
+        assert residuals.index.equals(r.y.index)
+        assert residuals.notna().all()
+    # With report-specific controls, the fitted values have the same support.
+    controls = d.reindex(r.y.index.droplevel('j'))
+    controls.index = r.y.index
+    fitted,_ = Md_generator(r.y,controls,method='linear',expected=True)
+    assert fitted.index.equals(r.y.index)
+    assert fitted.notna().all()
+
+
+@pytest.mark.parametrize('resample',[False,True,.5])
+def test_singleton_residual_has_zero_variance(resample):
+    index = pd.MultiIndex.from_product([[1,2],[0],['M'],['a','b']],names=['i','t','m','j'])
+    yhat = pd.Series([1.,2.,3.,4.],index=index)
+    r = Regression(y=yhat.iloc[:2]+1.,yhat=yhat)
+    assert_series_equal(r.predicted_expenditures(resample=resample),np.exp(yhat))
+    with pytest.raises(ValueError, match='tolerance'):
+        r.predicted_expenditures(resample=-.5)
+
+
 def test_score_reproduces_training_fit_with_missing_goods(fit):
     r,_,_ = fit
     scored = r.score_w(r.y,r.d)
@@ -5762,6 +5793,10 @@ def test_closed_form_matches_lsqr():
     with pytest.raises(ValueError):
         estimate_w(y0, truth['beta'], solver='nope')
     # A wide frame, with gaps where a good is not observed, gives the same.
+    Aw = estimate_w(y0.unstack('j'), truth['beta'])
+    for a, aw in zip(A, Aw):
+        assert a.sort_index().index.equals(aw.sort_index().index)
+        np.testing.assert_allclose(a.sort_index(), aw.sort_index(), atol=1e-8)
     Bw = estimate_w(y0.unstack('j'), truth['beta'], solver='closed_form')
     assert np.allclose(Bw[0].to_numpy(), B[0].to_numpy(), atol=1e-12)
     assert np.allclose(Bw[3].sort_index().to_numpy(), B[3].sort_index().to_numpy(), atol=1e-12)

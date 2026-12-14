@@ -171,7 +171,7 @@ def agg_shares_and_mean_shares(df,figname=None,ConfidenceIntervals=False,ax=None
             # Sample households in each  round with replacement
             bootdf=mydf.iloc[np.random.randint(0,df.shape[0],df.shape[0]),:]
             bootdf.reset_index(inplace=True)
-            bootdf.loc[:,'j']=list(range(bootdf.shape[0]))
+            bootdf['j']=range(len(bootdf))
             bootdf.set_index(['t','j'],inplace=True)
             shares,mr=expenditure_shares(bootdf)
             M=np.dstack((M,mr.values))
@@ -742,7 +742,8 @@ b0,ce0,d0=estimate_bdce_with_missing_values(y,np.log(dz),return_v=False)
 myce0=ce0.copy()
 cehat=svd_rank1_approximation_with_missing_data(myce0)
 
-rho=pd.concat([ce0.stack(dropna=False),cehat.stack()],axis=1).corr().iloc[0,1]
+# Correlation uses only the pairs observed in both series.
+rho=ce0.stack().dropna().corr(cehat.stack().dropna())
 
 print("Norm of error in approximation of CE: %f; Correlation %f." % (df_norm(cehat,ce0)/df_norm(ce0),rho))
 #+end_src

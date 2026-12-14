@@ -76,8 +76,10 @@ def construct_df(VARS,INDICES,convert_categoricals=False,dvcstream=False,label_m
         for index in indices.keys(): # Cast to simplest type (int or str)
             try:
                 df[index] = df[index].astype(int)
-            except ValueError:
-                df[index] = df[index].astype(str)
+            except (ValueError,TypeError):
+                # Preserve missing IDs across pandas versions. Never pool
+                # unidentified households under the literal string 'nan'.
+                df[index] = df[index].astype(str).where(df[index].notna())
         df.set_index(list(indices.keys()),inplace=True)
         return df
 
@@ -111,6 +113,25 @@ def construct_df(VARS,INDICES,convert_categoricals=False,dvcstream=False,label_m
     df = pd.concat(by_year,axis=0)
     return df
 
+#+end_src
+
+** Missing identifiers
+
+#+begin_src python :tangle ../cfe/test/test_input_files.py :eval never-export
+import pandas as pd
+from cfe.input_files import construct_df
+
+
+def test_missing_id_stays_missing(tmp_path):
+    path = str(tmp_path/'items.csv')
+    pd.DataFrame({'HH':['a',None,'b'],'ITEM':[1,2,1],'V':[3,4,5]}).to_csv(path,index=False)
+    variables = pd.DataFrame({'t':[1],'Output':['value'],'File':[path],
+                              'Grouping':['None'],'Mapping':['V']})
+    indices = pd.DataFrame({'File':[path],'i':['ITEM'],'j':['HH'],'t':[1]}).set_index('File')
+    result = construct_df(variables,indices)
+    assert len(result) == 3
+    assert result.index.get_level_values('j').isna().sum() == 1
+    assert result.groupby(level='j').value.sum().to_dict() == {'a':3,'b':5}
 #+end_src
 
 * Code for Comparing Labels Across Rounds
