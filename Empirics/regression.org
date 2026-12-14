@@ -109,8 +109,8 @@ def inner(a,b,idxout,colsout,fill_value=None,method='sum'):
 def iqr(x,std=False):
     y = np.diff(x.quantile([0.25,0.75]))[0]
 
-    # Ratio between std deviation and iqr for normal distribution
-    if std: y = y*1.3489795
+    # For a Gaussian, IQR = 2 Phi^{-1}(.75) times the standard deviation.
+    if std: y = y/1.3489795
 
     return y
 #+end_src
@@ -6594,6 +6594,37 @@ import pytest
 import cfe
 from cfe import dgp
 from cfe import bootstrap as bs
+
+
+def test_legacy_beta_se_on_fixed_draws(monkeypatch):
+    from scipy.special import ndtri
+    import cfe.regression as rg
+
+    # The Gaussian IQR is 2 Phi^{-1}(.75) standard deviations.
+    q = ndtri(.75)
+    x = pd.Series([-3., -q, 0., q, 3.])
+    assert rg.iqr(x) == pytest.approx(2*q)
+    assert rg.iqr(x, std=True) == pytest.approx(1.)
+
+    y, d = _data()
+    r = cfe.Regression(y=y, d=d)
+    beta = r.get_beta()
+    estimate = rg.estimate_beta
+    draws = []
+    rng = np.random.default_rng(1515)
+
+    def draw(*args, **kwargs):
+        if kwargs.get('return_se'):
+            return estimate(*args, **kwargs)
+        b = beta + rng.normal(size=len(beta))
+        draws.append(b)
+        return b.to_frame('beta'), None, None
+
+    monkeypatch.setattr(rg, 'estimate_beta', draw)
+    pd.testing.assert_series_equal(r.get_beta(compute_se=True, bootstrap_tol=1.), beta)
+    B = pd.DataFrame(draws)
+    np.testing.assert_allclose(r.beta_se, (B.quantile(.75)-B.quantile(.25))/(2*q))
+    pd.testing.assert_frame_equal(r.beta_V, B.cov())
 
 
 def _data(N=80, T=3, J=6, seed=7, thin=None):
